@@ -1,0 +1,142 @@
+"""Each write runs in one database transaction, including the READY job."""
+
+import hashlib
+import json
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Header, HTTPException, Request
+from psycopg.types.json import Jsonb
+
+from .auth import User
+from .db import one
+from .models import NewOrder, OrderView, Transition
+
+router = APIRouter(prefix="/api/orders", tags=["Orders"])
+
+
+def display(row):
+    return {
+        k: row[k]
+        for k in ("id", "customer_id", "restaurant_id", "rider_id", "status", "total", "created_at")
+    } | {"paid": row["paid_at"] is not None}
+
+
+async def get_row(conn, order_id, *, lock=False):
+    sql = "SELECT * FROM orders WHERE id=%s" + (" FOR UPDATE" if lock else "")
+    row = await one(conn, sql, (order_id,))
+    if not row:
+        raise HTTPException(404, "Order not found")
+    return row
+
+
+@router.post("", status_code=201, response_model=OrderView)
+async def place(
+    body: NewOrder,
+    request: Request,
+    user: User,
+    idempotency_key: Annotated[str, Header(min_length=1, max_length=200, pattern=r"\S")],
+):
+    user.require("customer")
+    data = body.model_dump(mode="json")
+    fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    point = body.delivery_location
+    async with request.app.state.pool.connection() as conn:
+        if not await one(
+            conn, "SELECT 1 FROM actors WHERE id=%s AND role='restaurant'", (body.restaurant_id,)
+        ):
+            raise HTTPException(404, "Restaurant not found")
+        row = await one(
+            conn,
+            """
+            INSERT INTO orders(customer_id,restaurant_id,idem,fingerprint,total,items,destination)
+            SELECT id,%s,%s,%s,%s,%s,COALESCE(
+              ST_SetSRID(ST_MakePoint(%s::float8,%s::float8),4326)::geography,home)
+            FROM actors WHERE id=%s AND role='customer'
+            ON CONFLICT(customer_id,idem) DO NOTHING RETURNING *
+            """,
+            (
+                body.restaurant_id,
+                idempotency_key,
+                fingerprint,
+                body.total,
+                Jsonb(data["items"]),
+                point.lng if point else None,
+                point.lat if point else None,
+                user.id,
+            ),
+        )
+        if not row:
+            row = await one(
+                conn,
+                "SELECT * FROM orders WHERE customer_id=%s AND idem=%s",
+                (user.id, idempotency_key),
+            )
+            if not row or row["fingerprint"] != fingerprint:
+                raise HTTPException(409, "Idempotency key previously used with different data")
+    return display(row)
+
+
+@router.get("/{id}", response_model=OrderView)
+async def read_order(id: UUID, user: User, request: Request):
+    async with request.app.state.pool.connection() as conn:
+        row = await get_row(conn, id)
+    if user.role != "admin" and user.id != row.get(user.role + "_id"):
+        raise HTTPException(403, "This order belongs to another actor")
+    return display(row)
+
+
+# Target -> previous state, acting role, timeline field. Assignment keeps the order READY.
+STEPS = {
+    "ACCEPTED": ("PLACED", "restaurant", "accepted_at"),
+    "READY": ("ACCEPTED", "restaurant", "ready_at"),
+    "PICKED_UP": ("READY", "rider", "picked_at"),
+    "DELIVERED": ("PICKED_UP", "rider", "finished_at"),
+}
+
+
+@router.post("/{id}/status", response_model=OrderView)
+async def change_status(id: UUID, body: Transition, user: User, request: Request):
+    target = body.status
+    async with request.app.state.pool.connection() as conn:
+        row = await get_row(conn, id, lock=True)
+        if target == "CANCELLED":
+            if user.role != "admin":
+                if user.role not in ("customer", "restaurant"):
+                    raise HTTPException(403, "Only the customer, restaurant or admin may cancel")
+                user.require(user.role, row[user.role + "_id"])
+            allowed = {"PLACED"} if user.role == "customer" else {"PLACED", "ACCEPTED", "READY"}
+            if row["status"] not in allowed:
+                raise HTTPException(409, "Cancellation no longer allowed")
+            field = "finished_at"
+        else:
+            if target not in STEPS:
+                raise HTTPException(409, "Illegal transition")
+            previous, role, field = STEPS[target]
+            if user.role != role or row[role + "_id"] != user.id:
+                raise HTTPException(403, "Wrong role or actor for this step")
+            if row["status"] != previous:
+                raise HTTPException(409, f"Expected {previous} before {target}")
+            if not row["paid_at"]:
+                raise HTTPException(409, "Payment required before acceptance")
+
+        # The column name only comes from the constant allow-list above.
+        row = await one(
+            conn,
+            f"""
+            UPDATE orders SET status=%s, {field}=clock_timestamp()
+            WHERE id=%s RETURNING *
+            """,
+            (target, id),
+        )
+        if target == "READY":
+            await conn.execute("INSERT INTO jobs(order_id) VALUES(%s)", (id,))
+        if target in ("CANCELLED", "DELIVERED"):
+            await conn.execute("DELETE FROM jobs WHERE order_id=%s", (id,))
+            await conn.execute(
+                """
+                UPDATE offers SET state=%s WHERE order_id=%s AND state IN ('OPEN','ASSIGNED')
+                """,
+                ("DONE" if target == "DELIVERED" else "CANCELLED", id),
+            )
+    return display(row)

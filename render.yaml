@@ -1,0 +1,26 @@
+# For a later evaluation deployment only. Both plans must remain free.
+databases:
+  - name: tomato-eval-db
+    plan: free
+    databaseName: tomato
+    user: tomato
+    ipAllowList: []
+services:
+  - type: web
+    name: tomato-live-dispatch
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-eval-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: WEBHOOK_SECRET
+        sync: false
+      - key: ENABLE_EVAL
+        value: "true"
+      - key: RUN_WORKER
+        value: "true"

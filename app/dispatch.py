@@ -1,0 +1,108 @@
+"""Durable dispatch. Only the worker searches for riders or creates offers."""
+
+import asyncio
+import logging
+import os
+
+from psycopg import Error
+
+from .db import initialize, make_pool, one
+
+log = logging.getLogger("tomato.dispatch")
+
+# Rediscovery after a full pass favors the least recently tried rider.
+# Lock one physical slot instead of serializing all riders in a city.
+NEAREST = """
+    SELECT s.rider_id,s.slot
+    FROM actors AS shop
+    JOIN positions AS p ON ST_DWithin(p.point,shop.home,%s)
+    JOIN rider_slots AS s ON s.rider_id=p.rider_id
+    LEFT JOIN LATERAL (
+        SELECT max(created_at) AS last_try FROM offers
+        WHERE order_id=%s AND rider_id=s.rider_id
+    ) AS h ON true
+    WHERE shop.id=%s
+      AND p.seen_at > statement_timestamp() - interval '60 seconds'
+      AND (h.last_try IS NULL OR h.last_try < statement_timestamp() - interval '60 seconds')
+      AND NOT EXISTS (
+        SELECT 1 FROM offers AS taken
+        WHERE taken.rider_id=s.rider_id AND taken.slot=s.slot
+          AND taken.state IN ('OPEN','ASSIGNED'))
+    ORDER BY h.last_try NULLS FIRST, ST_Distance(p.point,shop.home), s.rider_id,s.slot
+    LIMIT 1 FOR UPDATE OF s SKIP LOCKED
+"""
+
+
+async def dispatch_one(pool):
+    """Handle one due order. On crash PostgreSQL rolls back and unlocks it."""
+    async with pool.connection() as conn:
+        job = await one(
+            conn,
+            """
+            SELECT o.id,o.restaurant_id FROM jobs j JOIN orders o ON o.id=j.order_id
+            WHERE j.due_at <= statement_timestamp() AND o.status='READY' AND o.rider_id IS NULL
+            ORDER BY j.due_at,j.order_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED
+            """,
+        )
+        if not job:
+            return False
+        oid = job["id"]
+        # Recheck with a fresh snapshot after locking. Acceptance locks the same order.
+        if not await one(
+            conn, "SELECT 1 FROM jobs WHERE order_id=%s AND due_at<=clock_timestamp()", (oid,)
+        ):
+            return False
+        await conn.execute(
+            """
+            UPDATE offers SET state='EXPIRED'
+            WHERE order_id=%s AND state='OPEN' AND expires_at<=clock_timestamp()
+            """,
+            (oid,),
+        )
+        candidate = await one(
+            conn, NEAREST, (int(os.getenv("RADIUS_METERS", "5000")), oid, job["restaurant_id"])
+        )
+        if not candidate:
+            await conn.execute(
+                """
+                UPDATE jobs SET due_at=clock_timestamp()+interval '1 second',
+                                last_result='NO_RIDER_AVAILABLE' WHERE order_id=%s
+                """,
+                (oid,),
+            )
+            return True
+        offer = await one(
+            conn,
+            """
+            INSERT INTO offers(order_id,rider_id,slot) VALUES(%s,%s,%s)
+            ON CONFLICT DO NOTHING RETURNING expires_at
+            """,
+            (oid, candidate["rider_id"], candidate["slot"]),
+        )
+        if offer:
+            await conn.execute(
+                "UPDATE jobs SET due_at=%s,last_result='OFFERED' WHERE order_id=%s",
+                (offer["expires_at"], oid),
+            )
+        # A competing transaction may have won a slot. The due job remains retryable.
+    return True
+
+
+async def consume(pool):
+    while True:
+        try:
+            if not await dispatch_one(pool):
+                await asyncio.sleep(0.25)
+        except (Error, TimeoutError):
+            log.exception("Database unavailable during dispatch, retrying")
+            await asyncio.sleep(1)
+
+
+async def standalone():
+    async with make_pool() as pool:
+        await initialize(pool)
+        await consume(pool)
+
+
+if __name__ == "__main__":
+    asyncio.run(standalone())
