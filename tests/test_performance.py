@@ -1,6 +1,7 @@
 """Regression checks for the high-frequency request paths and worker wake-up."""
 
 import asyncio
+from contextlib import AsyncExitStack
 from datetime import datetime
 from types import SimpleNamespace
 from uuid import uuid4
@@ -47,6 +48,64 @@ async def test_single_statement_restores_transaction_mode(client):
         async with pool.connection() as reused:
             assert reused is conn
             assert not reused.autocommit
+
+
+async def test_duplicate_ready_queues_once_under_contention(client):
+    buyers, shop, (rider,) = await seed(client, 1)
+    order = (await place(client, buyers[0], shop)).raise_for_status().json()
+    (await client.post(HOOK, **payment(order))).raise_for_status()
+    (await step(client, order, shop, "ACCEPTED")).raise_for_status()
+    assert (await step(client, order, rider, "READY")).status_code == 403
+    replies = await asyncio.gather(*(step(client, order, shop, "READY") for _ in range(12)))
+    assert sorted(r.status_code for r in replies) == [200] + [409] * 11
+    async with app.state.pool.connection() as conn:
+        assert (await one(conn, "SELECT count(*) AS n FROM jobs"))["n"] == 1
+
+
+async def test_claim_progresses_with_all_feed_connections_busy(client):
+    buyers, shop, (rider,) = await seed(client, 1)
+    await ping(client, rider, 12.97)
+    order = await ready(client, buyers[0], shop)
+    await race(1)
+    (offer,) = await offers(client, rider)
+    async with AsyncExitStack() as stack:
+        feeds = app.state.feeds
+        for _ in range(feeds.max_size):
+            conn = await stack.enter_async_context(feeds.connection())
+            assert conn.autocommit
+        response = await asyncio.wait_for(take(client, rider, offer), 2)
+        assert response.raise_for_status().json()["id"] == order["id"]
+
+
+async def test_missing_job_rolls_back_the_entire_claim(client):
+    buyers, shop, (rider,) = await seed(client, 1)
+    await ping(client, rider, 12.97)
+    order = await ready(client, buyers[0], shop)
+    await race(1)
+    (offer,) = await offers(client, rider)
+    async with app.state.pool.connection() as conn:
+        await conn.execute("DELETE FROM jobs WHERE order_id=%s", (order["id"],))
+    assert (await take(client, rider, offer)).status_code == 409
+    assert await offers(client, rider) == [offer]
+    current = (await client.get(path(order), headers=auth(buyers[0]))).raise_for_status().json()
+    assert current["assigned_at"] is None and current["rider_id"] is None
+
+
+async def test_regular_and_parameterized_inboxes_enforce_same_auth(client):
+    _, _, (rider, other) = await seed(client)
+    for query in ("", "?wait_seconds=0"):
+        url = rp(rider) + "/offers" + query
+        assert (await client.get(url)).status_code == 401
+        assert (await client.get(url, headers=auth(other))).status_code == 403
+        assert (await client.get(url, headers=auth(rider))).json() == {"offers": []}
+        url = rp(rider) + "/location" + query
+        assert (
+            await client.post(url, json={"lat": 1, "lng": 2}, headers=auth(other))
+        ).status_code == 403
+        invalid = await client.post(url, json={"lat": "1", "lng": 2}, headers=auth(rider))
+        assert invalid.status_code == 422 and invalid.json()["error"]["code"] == 422
+        result = await client.post(url, json={"lat": 1, "lng": 2}, headers=auth(rider))
+        assert result.raise_for_status().json()["rider_id"] == rider["id"]
 
 
 async def test_commit_wakes_worker_and_leaves_a_durable_job(client):

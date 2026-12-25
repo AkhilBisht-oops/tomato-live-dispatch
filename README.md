@@ -135,6 +135,10 @@ An example error is `{"error":{"code":409,"message":"Payment required before acc
 
 ### Dispatch, batching and rate limits
 
+At startup the service warms two PostgreSQL pools. Four connections are reserved for GPS and offer inbox traffic, and up to eight handle order transactions, dispatch and other requests. The separate notification listener has one connection. A guarded READY update and its queue insert share a single statement. The worker starts a notified job immediately. Rider acceptance calls `tomato_claim` in PostgreSQL, where the order and GPS locks, expiry check, assignment and recovery deadline share one transaction.
+
+Each group of 100 successful claims emits a `Dispatch timings` log line with median, 95th percentile and maximum milliseconds. `ready_to_offer` includes waiting for capacity. `offer_to_claim_request` covers the time until PostgreSQL receives the acceptance statement, including polling, rider response, network transit and any wait for a connection. `claim_sql` measures the time inside PostgreSQL until assignment. `accept_handler` measures the overlapping application interval through the database response. These aggregate logs contain no identifiers. The benchmark includes the HTTP response to the client.
+
 To wait for an offer, call `GET /api/riders/{id}/offers?wait_seconds=8` while the rider has space. Existing offers return immediately. An empty inbox waits for a committed offer or returns an empty list on timeout. Reissue the request after handling the response and keep sending GPS in parallel. Requests without the parameter still return immediately. Each rider must explicitly accept the offer.
 
 The API registers a rider-specific event before reading the inbox. It releases the database connection during the wait. One shared listener receives PostgreSQL notifications and wakes that rider. The API verifies open offers against the database again before responding. A delivery or cancellation that frees a slot brings forward one waiting job for the same restaurant. Only the worker chooses a rider.

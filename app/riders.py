@@ -1,25 +1,67 @@
 import asyncio
+import logging
 import os
 import time
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import Response
+from fastapi.routing import APIRoute
+from psycopg.errors import NoDataFound, RaiseException
 
-from .auth import User
+from .auth import User, authenticate, bearer
 from .db import many, one, single_statement
 from .dispatch import PICKUP_GRACE
 from .models import BatchPickup, Inbox, LocationAck, OrderView, Point
 from .orders import display
 
-router = APIRouter(prefix="/api/riders", tags=["Riders"])
+
+class FeedRoute(APIRoute):
+    """Use direct model parsing for frequent JSON pings and inbox reads.
+
+    Both paths call the same authenticator, owner checks and endpoint functions.
+    Other requests use FastAPI's normal dependency and validation machinery.
+    """
+
+    def get_route_handler(self):
+        default = super().get_route_handler()
+        model = self.response_model
+        if model not in (LocationAck, Inbox) or self.dependencies:
+            return default
+
+        async def handle(request: Request):
+            if request.scope["query_string"] or request.app.dependency_overrides:
+                return await default(request)
+            try:
+                rider_id = UUID(request.path_params["id"])
+                if model is LocationAck:
+                    if request.headers.get("content-type") != "application/json":
+                        return await default(request)
+                    point = Point.model_validate_json(await request.body())
+            except ValueError:
+                # Preserve FastAPI's normal error messages and status codes.
+                return await default(request)
+            principal = await authenticate(request, await bearer(request))
+            if model is LocationAck:
+                result = await self.endpoint(rider_id, point, request, principal)
+            else:
+                result = await self.endpoint(rider_id, request, principal)
+            return Response(
+                model.model_validate(result).model_dump_json(), media_type="application/json"
+            )
+
+        return handle
+
+
+router = APIRouter(prefix="/api/riders", tags=["Riders"], route_class=FeedRoute)
 
 
 @router.post("/{id}/location", response_model=LocationAck)
 async def location(id: UUID, body: Point, request: Request, user: User):
     """The server clock determines freshness. Keep one indexed point per rider."""
     user.require("rider", id)
-    async with single_statement(request.app.state.pool) as conn:
+    async with request.app.state.feeds.connection() as conn:
         return await one(
             conn,
             """
@@ -33,7 +75,7 @@ async def location(id: UUID, body: Point, request: Request, user: User):
 
 
 async def open_offers(pool, rider_id):
-    async with single_statement(pool) as conn:
+    async with pool.connection() as conn:
         return await many(
             conn,
             """
@@ -56,7 +98,7 @@ async def offers(
     user.require("rider", id)
     state = request.app.state
     if not wait_seconds:
-        return {"offers": await open_offers(state.pool, id)}
+        return {"offers": await open_offers(state.feeds, id)}
 
     # Subscribe before reading so an offer cannot fall between the read and wait.
     # No connection is checked out while the rider waits for a notification.
@@ -68,7 +110,7 @@ async def offers(
         while True:
             flag.clear()
             listening = state.updates.listening.is_set()
-            rows = await open_offers(state.pool, id)
+            rows = await open_offers(state.feeds, id)
             remaining = deadline - time.monotonic()
             valid_for = user.expires_at - time.time()
             if valid_for <= 0:
@@ -86,55 +128,56 @@ async def offers(
         state.updates.unsubscribe(key, flag)
 
 
+class AssignmentTimes:
+    """Log aggregate timing only. No order IDs, coordinates or credentials."""
+
+    def __init__(self):
+        self.samples = []
+
+    def record(self, row, request_start):
+        # All three timestamps in each difference come from PostgreSQL.
+        dispatch = (row["offered_at"] - row["ready_at"]).total_seconds()
+        response = (row["received_at"] - row["offered_at"]).total_seconds()
+        claim = (row["assigned_at"] - row["received_at"]).total_seconds()
+        handler = time.monotonic() - request_start
+        self.samples.append((dispatch, response, claim, handler))
+        if len(self.samples) == 100:
+            fields = ("ready_to_offer", "offer_to_claim_request", "claim_sql", "accept_handler")
+            summaries = []
+            for name, values in zip(fields, zip(*self.samples, strict=True), strict=True):
+                ms = sorted(round(value * 1000) for value in values)
+                summaries.append(f"{name}={ms[49]}/{ms[94]}/{ms[-1]}")
+            logging.getLogger("uvicorn.error").info(
+                "Dispatch timings n=100 p50/p95/max_ms %s", " ".join(summaries)
+            )
+            self.samples.clear()
+
+
 @router.post("/{id}/offers/{offerId}/accept", response_model=OrderView)
 async def accept(id: UUID, offerId: UUID, request: Request, user: User):
     user.require("rider", id)
-    async with request.app.state.pool.connection() as conn:
-        # As in dispatch and cancellation, acquire the order lock first.
-        order = await one(
-            conn,
-            """SELECT o.id,o.status,o.rider_id,o.restaurant_id
-               FROM offers f JOIN orders o ON o.id=f.order_id
-               WHERE f.id=%s AND f.rider_id=%s FOR UPDATE OF o""",
-            (offerId, id),
-        )
-        if not order:
-            raise HTTPException(404, "Offer not found")
-        if order["status"] != "READY" or order["rider_id"] is not None:
-            raise HTTPException(409, "Order no longer available")
-        # Lock the latest ping so movement and acceptance have a defined order.
-        if not await one(
-            conn,
-            """
-            SELECT 1 FROM positions p JOIN actors shop ON shop.id=%s
-            WHERE p.rider_id=%s AND p.seen_at>clock_timestamp()-interval '60 seconds'
-              AND ST_DWithin(p.point,shop.home,%s)
-            FOR UPDATE OF p
-            """,
-            (order["restaurant_id"], id, int(os.getenv("RADIUS_METERS", "5000"))),
-        ):
-            raise HTTPException(409, "Rider offline or outside dispatch radius")
-        # Only a successful claim can change the order or its recovery deadline.
-        row = await one(
-            conn,
-            """
-            WITH won AS (
-                UPDATE offers SET state='ASSIGNED'
-                WHERE id=%s AND state='OPEN' AND expires_at>clock_timestamp()
-                RETURNING order_id,rider_id
-            ), assigned AS (
-                UPDATE orders o SET rider_id=w.rider_id,assigned_at=clock_timestamp()
-                FROM won w WHERE o.id=w.order_id RETURNING o.*
-            ), monitored AS (
-                UPDATE jobs j SET due_at=a.assigned_at+%s,last_result='ASSIGNED'
-                FROM assigned a WHERE j.order_id=a.id RETURNING j.order_id
+    start = time.monotonic()
+    try:
+        async with single_statement(request.app.state.pool) as conn:
+            row = await one(
+                conn,
+                """SELECT (accepted).*, offered_at, statement_timestamp() AS received_at
+                   FROM tomato_claim(%s,%s,%s,%s)""",
+                (offerId, id, int(os.getenv("RADIUS_METERS", "5000")), PICKUP_GRACE),
             )
-            SELECT a.* FROM assigned a JOIN monitored m ON m.order_id=a.id
-            """,
-            (offerId, PICKUP_GRACE),
-        )
-        if not row:
-            raise HTTPException(409, "Offer expired or withdrawn")
+    except NoDataFound:
+        raise HTTPException(404, "Offer not found") from None
+    except RaiseException as exc:
+        # Only expose the known rejection reasons from tomato_claim.
+        reason = exc.diag.message_primary
+        if reason not in {
+            "Order no longer available",
+            "Rider offline or outside dispatch radius",
+            "Offer expired or withdrawn",
+        }:
+            raise
+        raise HTTPException(409, reason) from None
+    request.app.state.assignment_times.record(row, start)
     return display(row)
 
 

@@ -11,7 +11,7 @@ from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
 from .auth import User
-from .db import enabled, many, one
+from .db import enabled, many, one, single_statement
 from .models import NewOrder, OrderView, RefundConfirmation, Transition
 
 router = APIRouter(prefix="/api/orders", tags=["Orders"])
@@ -197,9 +197,40 @@ async def confirm_refund(id: UUID, body: RefundConfirmation, user: User, request
     return display(row)
 
 
+async def restaurant_step(pool, oid, target, user):
+    """A guarded update serializes concurrent requests and queues READY atomically."""
+    previous, role, field = STEPS[target]
+    user.require(role)
+    sql = f"""
+        UPDATE orders SET status=%s, {field}=clock_timestamp()
+        WHERE id=%s AND restaurant_id=%s AND status=%s AND paid_at IS NOT NULL
+        RETURNING id,customer_id,restaurant_id,rider_id,status,total,
+            created_at,paid_at,refunded_at,ready_at,assigned_at
+    """
+    if target == "READY":
+        sql = f"""
+            WITH changed AS ({sql}), queued AS (
+                INSERT INTO jobs(order_id) SELECT id FROM changed
+                RETURNING pg_notify('tomato_dispatch','')
+            ) SELECT * FROM changed
+        """
+    async with single_statement(pool) as conn:
+        row = await one(conn, sql, (target, oid, user.id, previous))
+        if row:
+            return display(row)
+        # The common success path takes one trip. On rejection, explain why.
+        order = await get_row(conn, oid)
+        user.require(role, order["restaurant_id"])
+        if order["status"] == previous and not order["paid_at"]:
+            raise HTTPException(409, "Payment required before acceptance")
+        raise HTTPException(409, f"Expected {previous} before {target}")
+
+
 @router.post("/{id}/status", response_model=OrderView)
 async def change_status(id: UUID, body: Transition, user: User, request: Request):
     target = body.status
+    if target in ("ACCEPTED", "READY"):
+        return await restaurant_step(request.app.state.pool, id, target, user)
     async with request.app.state.pool.connection() as conn:
         row = await one(
             conn,
@@ -236,15 +267,7 @@ async def change_status(id: UUID, body: Transition, user: User, request: Request
                 created_at,paid_at,refunded_at,ready_at,assigned_at
         """
         params = (target, id)
-        if target == "READY":
-            # Commit the transition, queue entry and wake-up together.
-            update = f"""
-                WITH changed AS ({update}), queued AS (
-                    INSERT INTO jobs(order_id) SELECT id FROM changed
-                    RETURNING pg_notify('tomato_dispatch','')
-                ) SELECT * FROM changed
-            """
-        elif target in ("PICKED_UP", "CANCELLED"):
+        if target in ("PICKED_UP", "CANCELLED"):
             update = f"WITH removed AS (DELETE FROM jobs WHERE order_id=%s) {update}"
             params = (id, target, id)
         row = await one(conn, update, params)

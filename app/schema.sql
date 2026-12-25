@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS positions (
     seen_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE INDEX IF NOT EXISTS positions_geo ON positions USING gist(point);
+CREATE INDEX IF NOT EXISTS positions_fresh ON positions(seen_at);
 
 -- One window per support caller, shared by every API process.
 CREATE TABLE IF NOT EXISTS support_usage (
@@ -125,3 +126,44 @@ CREATE OR REPLACE TRIGGER ping_changed AFTER INSERT OR UPDATE ON positions
     FOR EACH ROW EXECUTE FUNCTION signal_tracking();
 CREATE OR REPLACE TRIGGER order_changed AFTER UPDATE OF status,rider_id ON orders
     FOR EACH ROW EXECUTE FUNCTION signal_tracking();
+
+-- A single call keeps the order lock, the GPS check, the claim and its
+-- recovery deadline in one transaction without network pauses between locks.
+CREATE OR REPLACE FUNCTION tomato_claim(
+    requested_offer uuid, rider uuid, radius_m int, grace interval
+) RETURNS TABLE(accepted orders, offered_at timestamptz)
+LANGUAGE plpgsql AS $$
+DECLARE
+    target orders%ROWTYPE;
+BEGIN
+    SELECT o.* INTO target FROM orders o JOIN offers f ON f.order_id=o.id
+        WHERE f.id=requested_offer AND f.rider_id=rider FOR UPDATE OF o;
+    IF NOT FOUND THEN
+        RAISE NO_DATA_FOUND;
+    END IF;
+    IF target.status <> 'READY' OR target.rider_id IS NOT NULL THEN
+        RAISE EXCEPTION 'Order no longer available';
+    END IF;
+    PERFORM 1 FROM positions p JOIN actors shop ON shop.id=target.restaurant_id
+        WHERE p.rider_id=rider AND p.seen_at>clock_timestamp()-interval '60 seconds'
+          AND ST_DWithin(p.point,shop.home,radius_m)
+        FOR UPDATE OF p;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Rider offline or outside dispatch radius';
+    END IF;
+    UPDATE offers SET state='ASSIGNED'
+        WHERE id=requested_offer AND state='OPEN' AND expires_at>clock_timestamp()
+        RETURNING created_at INTO offered_at;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Offer expired or withdrawn';
+    END IF;
+    UPDATE orders SET rider_id=rider,assigned_at=clock_timestamp()
+        WHERE id=target.id RETURNING * INTO accepted;
+    UPDATE jobs SET due_at=accepted.assigned_at+grace,last_result='ASSIGNED'
+        WHERE order_id=target.id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Offer expired or withdrawn';
+    END IF;
+    RETURN NEXT;
+END;
+$$;

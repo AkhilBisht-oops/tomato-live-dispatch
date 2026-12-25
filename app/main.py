@@ -24,13 +24,21 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("Set WEBHOOK_SECRET")
     if int(os.getenv("RADIUS_METERS", "5000")) <= 0:
         raise RuntimeError("RADIUS_METERS must be positive")
-    async with make_pool() as pool:
+    # Keep short GPS writes and inbox reads away from the transaction queue.
+    # Combined maximum remains 12 connections plus the shared LISTEN socket.
+    async with (
+        make_pool(min_size=4, max_size=8) as pool,
+        make_pool(min_size=3, max_size=4, autocommit=True) as feeds,
+    ):
         await initialize(pool)
+        await asyncio.gather(pool.wait(), feeds.wait())
         recovery = os.getenv("EVAL_CANCEL_BENCHMARK_AT")
         if recovery and enabled("ENABLE_EVAL"):
             async with pool.connection() as conn:
                 await cancel_interrupted_benchmark(conn, recovery)
         app.state.pool = pool
+        app.state.feeds = feeds
+        app.state.assignment_times = riders.AssignmentTimes()
         app.state.verified_tokens = OrderedDict()
         app.state.updates = tracking.Updates()
         tasks = [asyncio.create_task(app.state.updates.listen(), name="tracking")]
@@ -96,5 +104,7 @@ async def health(request: Request):
     if any(task.done() for task in tasks):
         raise HTTPException(503, "Background task stopped")
     async with request.app.state.pool.connection() as conn:
+        await conn.execute("SELECT 1")
+    async with request.app.state.feeds.connection() as conn:
         await conn.execute("SELECT 1")
     return {"status": "ok", "tasks": [t.get_name() for t in tasks]}

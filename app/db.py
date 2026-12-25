@@ -13,13 +13,13 @@ def enabled(key: str, default="false") -> bool:
     return os.getenv(key, default).lower() in {"1", "true", "yes"}
 
 
-def make_pool():
+def make_pool(*, min_size=1, max_size=12, autocommit=False):
     return AsyncConnectionPool(
         os.environ["DATABASE_URL"],
         open=False,
-        min_size=1,
-        max_size=12,
-        kwargs={"row_factory": dict_row},
+        min_size=min_size,
+        max_size=max_size,
+        kwargs={"row_factory": dict_row, "autocommit": autocommit},
     )
 
 

@@ -154,7 +154,11 @@ async def consume(pool, wake=None):
     while True:
         try:
             if wake is not None:
+                signalled = wake.is_set()
                 wake.clear()
+                if signalled:
+                    # First job on a commit needs no demand-counting round trip.
+                    await dispatch_one(pool)
             if not await dispatch_wave(pool):
                 if wake is None:
                     await asyncio.sleep(0.25)
