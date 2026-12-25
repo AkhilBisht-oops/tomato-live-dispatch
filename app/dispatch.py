@@ -71,17 +71,12 @@ async def dispatch_one(pool):
             SELECT o.id,o.restaurant_id,o.rider_id,o.assigned_at
             FROM jobs j JOIN orders o ON o.id=j.order_id
             WHERE j.due_at <= statement_timestamp() AND o.status='READY'
-            ORDER BY j.due_at,j.order_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED
+            ORDER BY j.due_at,j.order_id LIMIT 1 FOR UPDATE OF o,j SKIP LOCKED
             """,
         )
         if not job:
             return False
         oid = job["id"]
-        # Recheck with a fresh snapshot after locking. Acceptance locks the same order.
-        if not await one(
-            conn, "SELECT 1 FROM jobs WHERE order_id=%s AND due_at<=clock_timestamp()", (oid,)
-        ):
-            return False
         if job["rider_id"] and await check_assignment(conn, job):
             return True
         await conn.execute(
@@ -91,9 +86,17 @@ async def dispatch_one(pool):
             """,
             (oid,),
         )
-        candidate = await one(
-            conn, NEAREST, (int(os.getenv("RADIUS_METERS", "5000")), oid, job["restaurant_id"])
-        )
+        await reserve_offer(conn, oid, job["restaurant_id"])
+    return True
+
+
+async def reserve_offer(conn, oid, restaurant_id):
+    # A search can see a free slot, then lock it just after another order commits.
+    # Retry with a fresh READ COMMITTED snapshot while we still own this order.
+    # Bound the work per transaction. On exhaustion the job remains due.
+    radius = int(os.getenv("RADIUS_METERS", "5000"))
+    for _ in range(8):
+        candidate = await one(conn, NEAREST, (radius, oid, restaurant_id))
         if not candidate:
             await conn.execute(
                 """
@@ -102,7 +105,7 @@ async def dispatch_one(pool):
                 """,
                 (oid,),
             )
-            return True
+            return
         offer = await one(
             conn,
             """
@@ -116,8 +119,7 @@ async def dispatch_one(pool):
                 "UPDATE jobs SET due_at=%s,last_result='OFFERED' WHERE order_id=%s",
                 (offer["expires_at"], oid),
             )
-        # A competing transaction may have won a slot. The due job remains retryable.
-    return True
+            return
 
 
 async def consume(pool):

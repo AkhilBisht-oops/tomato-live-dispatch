@@ -132,3 +132,31 @@ async def test_recovery_without_backup_keeps_job_and_releases_slot(client):
     await ping(client, new, 12.971)
     await race(2)
     assert (await offers(client, new))[0]["order_id"] == order["id"]
+
+
+async def test_slot_conflict_retries_before_releasing_order(client, monkeypatch):
+    """Simulate a stale first candidate from a search overlapping a slot commit."""
+    from app import dispatch
+
+    buyers, shop, riders = await seed(client, 2, 1)
+    for rider, lat in zip(riders, (12.97, 12.971), strict=True):
+        await ping(client, rider, lat)
+    await ready(client, buyers[0], shop)
+    await race(1)
+    (first,) = await offers(client, riders[0])
+    second = await ready(client, buyers[1], shop)
+    real_one = dispatch.one
+    stale = True
+
+    async def stale_search(conn, query, params=()):
+        nonlocal stale
+        if query == dispatch.NEAREST and stale:
+            stale = False
+            return {"rider_id": riders[0]["id"], "slot": 1}
+        return await real_one(conn, query, params)
+
+    monkeypatch.setattr(dispatch, "one", stale_search)
+    await race(1)
+    assert await offers(client, riders[0]) == [first]
+    (replacement,) = await offers(client, riders[1])
+    assert replacement["order_id"] == second["id"]

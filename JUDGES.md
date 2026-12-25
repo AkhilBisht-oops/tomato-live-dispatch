@@ -75,7 +75,7 @@ Imagine rider C has two numbered bag spaces. Slot 1 already holds food. Orders X
 
 1. Worker X locks X and C's remaining slot 2.
 2. Worker Y locks Y. The query uses `SKIP LOCKED` so it can try a different slot without waiting behind X.
-3. A unique index permits only one OPEN or ASSIGNED offer for each rider and slot. A second index imposes the same restriction per order. PostgreSQL enforces both even if an earlier search read stale information.
+3. A unique index permits only one OPEN or ASSIGNED offer for each rider and slot. A second index imposes the same restriction per order. If the slot was taken after the search began, the worker searches again with a fresh database snapshot. After eight conflicting attempts the job stays due for another worker.
 4. Accepting changes OPEN to ASSIGNED in the same slot. Expiry, cancellation or delivery releases it. A foreign key requires the slot to actually exist.
 
 For two simultaneous accepts, both requests must lock the order. The second sees the first assignment after the lock is released and returns 409. Cancellation takes the same lock. These rules work across Python processes because the database owns the locks.
