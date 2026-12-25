@@ -36,7 +36,7 @@ def assignment_time(order):
     return (assigned - ready).total_seconds()
 
 
-async def benchmark(api, inbox, poll):
+async def benchmark(api, inbox, poll, steady=False):
     # The immediate-poll control shares the original 48-request budget with writes.
     # Long polls use a separate connection per rider to avoid starving accepts and GPS.
     limit = asyncio.Semaphore(48)
@@ -105,9 +105,10 @@ async def benchmark(api, inbox, poll):
 
     async def move(i, rider):
         phase = i * 2 * math.pi / RIDERS
+        offset = i * (5 / RIDERS if steady else 0.02)
         tick = 0
         while True:
-            await at(i * 0.02 + tick * 5)
+            await at(offset + tick * 5)
             t = elapsed()
             radius = 0.0005 + 0.003 * (1 + math.sin(t / 15 + phase)) / 2
             await request(
@@ -121,14 +122,34 @@ async def benchmark(api, inbox, poll):
                 },
             )
             pings[i] += 1
-            tick = max(tick + 1, int((elapsed() - i * 0.02) // 5) + 1)
+            tick = max(tick + 1, int((elapsed() - offset) // 5) + 1)
 
     async def accept_offers(i, rider):
-        nonlocal peak_load
         rid = rider["id"]
         path = f"/api/riders/{rid}/offers"
         headers = auth(rider)
-        await at(4 + 2.5 * i / RIDERS)
+
+        async def accept(offer):
+            nonlocal peak_load
+            oid = offer["order_id"]
+            assert oid in ready and oid not in assigned
+            result = await request(
+                "accept", "POST", f"{path}/{offer['offer_id']}/accept", headers=headers
+            )
+            accepted_at[oid] = elapsed()
+            assert result["id"] == oid and result["rider_id"] == rid and oid not in assigned
+            assigned[oid] = rid
+            latencies[oid] = accepted_at[oid] - ready[oid]
+            server_times[oid] = assignment_time(result)
+            loads[rid] += 1
+            peak_load = max(peak_load, loads[rid])
+            assert loads[rid] <= rider["capacity"]
+            if len(assigned) == 200:
+                full.set()
+            if len(assigned) == ORDERS:
+                all_assigned.set()
+
+        await at(3 + 2 * i / RIDERS if steady else 4 + 2.5 * i / RIDERS)
         while not all_assigned.is_set():
             if loads[rid] >= rider["capacity"]:
                 await asyncio.sleep(0.12)
@@ -136,26 +157,15 @@ async def benchmark(api, inbox, poll):
             t = elapsed()
             url = path if poll else path + "?wait_seconds=8"
             response = await request("inbox", "GET", url, headers=headers)
-            for offer in response["offers"]:
-                oid = offer["order_id"]
-                assert oid in ready and oid not in assigned
-                result = await request(
-                    "accept", "POST", f"{path}/{offer['offer_id']}/accept", headers=headers
-                )
-                accepted_at[oid] = elapsed()
-                assert result["id"] == oid and result["rider_id"] == rid and oid not in assigned
-                assigned[oid] = rid
-                latencies[oid] = accepted_at[oid] - ready[oid]
-                server_times[oid] = assignment_time(result)
-                loads[rid] += 1
-                peak_load = max(peak_load, loads[rid])
-                assert loads[rid] <= rider["capacity"]
-                if len(assigned) == 200:
-                    full.set()
-                if len(assigned) == ORDERS:
-                    all_assigned.set()
+            if steady and len(response["offers"]) > 1:
+                async with asyncio.TaskGroup() as claims:
+                    for offer in response["offers"]:
+                        claims.create_task(accept(offer))
+            else:
+                for offer in response["offers"]:
+                    await accept(offer)
             if poll:
-                await at(t + 2.5)
+                await at(t + (2.0 if steady else 2.5))
 
     async def deliver(oid, rider):
         result = await status(oid, rider, "DELIVERED")
@@ -262,7 +272,7 @@ async def benchmark(api, inbox, poll):
     for i in range(0, ORDERS, 10):
         await asyncio.gather(*(audit(oid) for oid in ids[i : i + 10]))
     return {
-        "mode": "poll_2.5s" if poll else "long_poll_8s",
+        "mode": "steady_2s" if steady else ("poll_2.5s" if poll else "long_poll_8s"),
         "utc": utc,
         "end": end,
         "seconds": round(duration, 3),
@@ -298,6 +308,9 @@ async def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--poll", action="store_true", help="Poll every 2.5 seconds (default)")
     mode.add_argument("--long-poll", action="store_true", help="Compare waiting inbox requests")
+    mode.add_argument(
+        "--steady", action="store_true", help="Stagger GPS and poll every two seconds"
+    )
     args = parser.parse_args()
     base = os.getenv("BASE_URL", "http://127.0.0.1:8000")
     async with (
@@ -318,7 +331,7 @@ async def main():
             ),
         ) as inbox,
     ):
-        result = await benchmark(api, inbox, not args.long_poll)
+        result = await benchmark(api, inbox, not args.long_poll, args.steady)
     print(json.dumps(result))
     if result["client_within_5s"] != ORDERS or result["database_within_5s"] != ORDERS:
         raise SystemExit("The five-second target was missed. See the measurements above.")

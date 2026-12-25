@@ -51,6 +51,8 @@ The test schedules three orders per second from second 3 through second 102.67, 
 
 The benchmark fails if any assignment exceeds five seconds by either measure. The default mode (`--poll`) uses the original 2.5-second polling interval and 48 shared connections. Rider clients start polling between seconds 4 and 6.5. Use `--long-poll` to compare an eight-second wait per rider with separate inbox connections. A single load generator opening 100 concurrent waiting connections can experience substantial startup delays. Rider response time, network conditions and free capacity affect the result.
 
+Use `python -m scripts.benchmark --steady` to model riders with evenly spaced GPS reports. Every rider still sends one update every five seconds. Their first pings span the five-second interval instead of clustering in the first two seconds. Each rider starts checking the inbox between seconds 3 and 5, polls every two seconds while available and accepts independent offers concurrently. The 48-request limit, 300-order arrival schedule, 200-slot capacity check, explicit acceptance endpoint and both five-second measurements are unchanged.
+
 The benchmark attempts restaurant cancellation of its own unfinished orders on interruption. If it lost its credentials, an operator can set `EVAL_CANCEL_BENCHMARK_AT` to the UTC start time printed by the benchmark and restart once. This evaluation-only recovery matches one incomplete benchmark with 100–299 synthetic orders, at least three minutes old, before any pickup. It checks the restaurant, route, amount and idempotency keys. It cancels the matched orders, keeps the history and removes their jobs. Clear the setting after use.
 
 ### Python development and tests
