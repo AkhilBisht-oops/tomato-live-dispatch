@@ -205,7 +205,11 @@ async def change_status(id: UUID, body: Transition, user: User, request: Request
             (target, id),
         )
         if target == "READY":
-            await conn.execute("INSERT INTO jobs(order_id) VALUES(%s)", (id,))
+            # NOTIFY fires on commit. The job remains durable if no worker is listening.
+            await conn.execute(
+                "INSERT INTO jobs(order_id) VALUES(%s) RETURNING pg_notify('tomato_dispatch','')",
+                (id,),
+            )
         if target in ("PICKED_UP", "CANCELLED", "DELIVERED"):
             await conn.execute("DELETE FROM jobs WHERE order_id=%s", (id,))
         if target in ("CANCELLED", "DELIVERED"):

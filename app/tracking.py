@@ -15,7 +15,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 
 from .auth import User
-from .db import one
+from .db import one, single_statement
 
 router = APIRouter()
 TERMINAL = {"DELIVERED", "CANCELLED"}
@@ -26,6 +26,7 @@ class Updates:
 
     def __init__(self):
         self.waiters = defaultdict(set)
+        self.dispatch_ready = asyncio.Event()
 
     def unsubscribe(self, key, flag):
         listeners = self.waiters[key]
@@ -40,7 +41,11 @@ class Updates:
                     os.environ["DATABASE_URL"], autocommit=True
                 ) as channel:
                     await channel.execute("LISTEN tomato_changes")
+                    await channel.execute("LISTEN tomato_dispatch")
                     async for notice in channel.notifies():
+                        if notice.channel == "tomato_dispatch":
+                            self.dispatch_ready.set()
+                            continue
                         for flag in self.waiters.get(notice.payload, ()):
                             flag.set()
             except (psycopg.Error, OSError):
@@ -49,7 +54,7 @@ class Updates:
 
 
 async def snapshot(pool, oid, user):
-    async with pool.connection() as conn:
+    async with single_statement(pool) as conn:
         return await read_tracking(conn, oid, user)
 
 

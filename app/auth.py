@@ -1,5 +1,6 @@
 """JWTs identify an actor. Always check ownership in addition to role."""
 
+import hmac
 import os
 import time
 from dataclasses import dataclass
@@ -38,19 +39,40 @@ def token(actor_id, role):
 
 
 async def authenticate(
+    request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ):
     if credentials:
+        # Retain only verified claims and a digest, never the bearer string. Each
+        # process has a bounded cache scoped to the application lifespan.
+        secret = os.environ["JWT_SECRET"]
+        cache = request.app.state.verified_tokens
+        key = hmac.digest(secret.encode(), credentials.credentials.encode(), "sha256")
+        cached = cache.get(key)
+        if cached:
+            if time.time() >= cached.expires_at:
+                del cache[key]
+                raise HTTPException(
+                    401,
+                    "Missing, expired or invalid bearer token",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            cache.move_to_end(key)
+            return cached
         try:
             data = jwt.decode(
                 credentials.credentials,
-                os.environ["JWT_SECRET"],
+                secret,
                 algorithms=["HS256"],
                 issuer="tomato",
                 options={"require": ["sub", "role", "iat", "exp"]},
             )
             if data["role"] in ("customer", "restaurant", "rider", "admin"):
-                return Principal(UUID(data["sub"]), data["role"], int(data["exp"]))
+                user = Principal(UUID(data["sub"]), data["role"], int(data["exp"]))
+                cache[key] = user
+                if len(cache) > 1024:
+                    cache.popitem(last=False)
+                return user
         except (jwt.InvalidTokenError, ValueError, TypeError):
             pass
     raise HTTPException(

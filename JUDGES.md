@@ -52,7 +52,9 @@ Restaurant request          Database                     Background worker
 
 A transaction is an all-or-nothing group of database changes. Saving READY and the job in one transaction means a crash cannot commit one without the other. The HTTP request finishes without waiting for a rider. A new worker can pick up an unfinished job after a restart.
 
-The async worker is a separate task in the same service to keep hosting simple. Its queue is durable. It can also run in a separate process. The worker checks for work every quarter second when idle. For a burst it runs up to four due jobs concurrently. This keeps room in the connection pool for location writes and offer acceptance.
+The async worker is a separate task in the same service to keep hosting simple. Its queue is durable. The shared listener wakes the worker when a READY job commits. A quarter-second poll handles dropped notifications, deadlines and standalone workers. For a burst it runs up to four due jobs concurrently. This keeps room in the connection pool for location writes and offer acceptance.
+
+On Linux, uvloop runs the event loop and httptools parses HTTP. Repeated JWTs reuse up to 1,024 verified identities per process. The lookup key depends on the signing secret. Expiry and ownership are still checked on every request. Rider pings and inbox reads use one SQL statement each with autocommit, while acceptance and order transitions retain full transactions.
 
 ### 5. How does the nearest rider win?
 

@@ -120,7 +120,7 @@ An example error is `{"error":{"code":409,"message":"Payment required before acc
 
 ### Dispatch, batching and rate limits
 
-* Dispatch runs outside the request. A worker reads the number of due jobs, capped at four, and processes up to that many in parallel. Each search starts with the nearest online rider with room inside the radius. An open offer reserves a slot for 30 seconds. After expiry the worker tries another rider, with a 60-second cooldown from offer creation for that order and rider.
+* Dispatch runs outside the request. Committing a READY job wakes the in-process worker through PostgreSQL NOTIFY. A 250 ms fallback poll covers missed signals, worker restarts and expiry deadlines. The worker handles up to four due jobs in parallel. Each search starts with the nearest online rider with room inside the radius. An open offer reserves a slot for 30 seconds. After expiry the worker tries another rider, with a 60-second cooldown from offer creation for that order and rider.
 * A rider can use batch pickup after separately accepting two READY orders from one restaurant with destinations at most 1 km apart. The transaction locks both orders and picks both up or neither. The rider receives the shorter of the two straight-line routes. Deliver each stop via its normal status endpoint. The second customer's ETA includes travel via the first stop and one minute for handoff until that delivery completes. Customer streams omit other customers' coordinates and IDs.
 * Support accepts 30 questions per authenticated actor per 60-second window, shared across API processes. Excess requests return 429 with `Retry-After` in seconds. The support limit never blocks location pings, the evaluation hooks, or rider acceptance.
 
@@ -152,6 +152,7 @@ The [CI workflow](.github/workflows/test.yml) runs the database tests, Docker bu
 | `ENABLE_EVAL` | Defaults off. Local setup and the evaluation blueprint enable synthetic actors. |
 | `RADIUS_METERS` | Search radius, default 5000. |
 | `RUN_WORKER` | Defaults true. Set false for a separate `python run.py worker` process. |
+| `ACCESS_LOG` | Set true to log each HTTP request. Off by default to reduce work on the free instance. Errors and startup events still log. |
 | `PORT`, `HOST` | Default 8000 and 127.0.0.1. The container listens on all container interfaces. |
 | `BASE_URL` | Optional simulator and demo override. Defaults to the local API. |
 

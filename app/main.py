@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -25,10 +26,15 @@ async def lifespan(app: FastAPI):
     async with make_pool() as pool:
         await initialize(pool)
         app.state.pool = pool
+        app.state.verified_tokens = OrderedDict()
         app.state.updates = tracking.Updates()
         tasks = [asyncio.create_task(app.state.updates.listen(), name="tracking")]
         if enabled("RUN_WORKER", "true"):
-            tasks.append(asyncio.create_task(dispatch.consume(pool), name="dispatch"))
+            tasks.append(
+                asyncio.create_task(
+                    dispatch.consume(pool, app.state.updates.dispatch_ready), name="dispatch"
+                )
+            )
         app.state.tasks = tasks
         try:
             yield
@@ -45,7 +51,7 @@ app = FastAPI(
     description="Use evaluation actors for demo JWTs. Pay before restaurant acceptance. "
     "Track an order with a streaming HTTP client.",
 )
-for module in (auth, orders, payments, riders, tracking, support, operations):
+for module in (riders, orders, payments, auth, tracking, support, operations):
     app.include_router(module.router)
 
 app.mount("/track", StaticFiles(directory=Path(__file__).with_name("static"), html=True))

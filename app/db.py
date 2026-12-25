@@ -1,4 +1,5 @@
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -18,8 +19,19 @@ def make_pool():
         open=False,
         min_size=1,
         max_size=12,
-        kwargs={"row_factory": dict_row, "prepare_threshold": None},
+        kwargs={"row_factory": dict_row},
     )
+
+
+@asynccontextmanager
+async def single_statement(pool):
+    """Skip BEGIN and COMMIT round trips for a single atomic SQL statement."""
+    async with pool.connection() as conn:
+        await conn.set_autocommit(True)
+        try:
+            yield conn
+        finally:
+            await conn.set_autocommit(False)
 
 
 async def initialize(pool):

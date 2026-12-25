@@ -9,7 +9,7 @@ from uuid import uuid4
 import uvicorn
 
 from app.auth import token
-from app.db import initialize, make_pool
+from app.db import enabled, initialize, make_pool
 from app.dispatch import standalone
 
 
@@ -33,13 +33,18 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    run = asyncio.run
+    if sys.platform == "linux":
+        import uvloop
+
+        run = uvloop.run
     if args.command == "api":
         config = uvicorn.Config(
             "app.main:app",
             host=os.getenv("HOST", "127.0.0.1"),
             port=int(os.getenv("PORT", "8000")),
-            loop="asyncio",
+            access_log=enabled("ACCESS_LOG"),
         )
-        asyncio.run(uvicorn.Server(config).serve())
+        run(uvicorn.Server(config).serve())
     else:
-        asyncio.run(standalone() if args.command == "worker" else admin())
+        run(standalone() if args.command == "worker" else admin())

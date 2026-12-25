@@ -7,7 +7,7 @@ from datetime import timedelta
 
 from psycopg import Error
 
-from .db import initialize, make_pool, one
+from .db import initialize, make_pool, one, single_statement
 
 log = logging.getLogger("tomato.dispatch")
 PICKUP_GRACE = timedelta(minutes=2)
@@ -19,10 +19,10 @@ NEAREST = """
     FROM actors AS shop
     JOIN positions AS p ON ST_DWithin(p.point,shop.home,%s)
     JOIN rider_slots AS s ON s.rider_id=p.rider_id
-    LEFT JOIN LATERAL (
-        SELECT max(created_at) AS last_try FROM offers
-        WHERE order_id=%s AND rider_id=s.rider_id
-    ) AS h ON true
+    LEFT JOIN (
+        SELECT rider_id,max(created_at) AS last_try FROM offers
+        WHERE order_id=%s GROUP BY rider_id
+    ) AS h ON h.rider_id=s.rider_id
     WHERE shop.id=%s
       AND p.seen_at > statement_timestamp() - interval '60 seconds'
       AND (h.last_try IS NULL OR h.last_try < statement_timestamp() - interval '60 seconds')
@@ -68,7 +68,7 @@ async def dispatch_one(pool):
         job = await one(
             conn,
             """
-            SELECT o.id,o.restaurant_id,o.rider_id,o.assigned_at
+            SELECT o.id,o.restaurant_id,o.rider_id,o.assigned_at,j.last_result
             FROM jobs j JOIN orders o ON o.id=j.order_id
             WHERE j.due_at <= statement_timestamp() AND o.status='READY'
             ORDER BY j.due_at,j.order_id LIMIT 1 FOR UPDATE OF o,j SKIP LOCKED
@@ -79,13 +79,14 @@ async def dispatch_one(pool):
         oid = job["id"]
         if job["rider_id"] and await check_assignment(conn, job):
             return True
-        await conn.execute(
-            """
-            UPDATE offers SET state='EXPIRED'
-            WHERE order_id=%s AND state='OPEN' AND expires_at<=clock_timestamp()
-            """,
-            (oid,),
-        )
+        if job["last_result"] == "OFFERED":
+            await conn.execute(
+                """
+                UPDATE offers SET state='EXPIRED'
+                WHERE order_id=%s AND state='OPEN' AND expires_at<=clock_timestamp()
+                """,
+                (oid,),
+            )
         await reserve_offer(conn, oid, job["restaurant_id"])
     return True
 
@@ -109,22 +110,22 @@ async def reserve_offer(conn, oid, restaurant_id):
         offer = await one(
             conn,
             """
-            INSERT INTO offers(order_id,rider_id,slot) VALUES(%s,%s,%s)
-            ON CONFLICT DO NOTHING RETURNING expires_at
+            WITH reserved AS (
+                INSERT INTO offers(order_id,rider_id,slot) VALUES(%s,%s,%s)
+                ON CONFLICT DO NOTHING RETURNING order_id,expires_at
+            )
+            UPDATE jobs j SET due_at=r.expires_at,last_result='OFFERED'
+            FROM reserved r WHERE j.order_id=r.order_id RETURNING j.order_id
             """,
             (oid, candidate["rider_id"], candidate["slot"]),
         )
         if offer:
-            await conn.execute(
-                "UPDATE jobs SET due_at=%s,last_result='OFFERED' WHERE order_id=%s",
-                (offer["expires_at"], oid),
-            )
             return
 
 
 async def dispatch_wave(pool):
     """Scale assignment work with demand, reserving most pool connections for the API."""
-    async with pool.connection() as conn:
+    async with single_statement(pool) as conn:
         demand = await one(
             conn,
             """
@@ -147,11 +148,20 @@ async def dispatch_wave(pool):
     return sum(results)
 
 
-async def consume(pool):
+async def consume(pool, wake=None):
+    """Wake on a committed READY job, and poll for expirations or missed signals."""
     while True:
         try:
+            if wake is not None:
+                wake.clear()
             if not await dispatch_wave(pool):
-                await asyncio.sleep(0.25)
+                if wake is None:
+                    await asyncio.sleep(0.25)
+                else:
+                    try:
+                        await asyncio.wait_for(wake.wait(), timeout=0.25)
+                    except TimeoutError:
+                        pass
         except (Error, TimeoutError):
             log.exception("Database unavailable during dispatch, retrying")
             await asyncio.sleep(1)

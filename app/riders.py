@@ -4,10 +4,10 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Request
 
 from .auth import User
-from .db import many, one
+from .db import many, one, single_statement
 from .dispatch import PICKUP_GRACE
 from .models import BatchPickup, Inbox, OrderView, Point
-from .orders import display, get_row
+from .orders import display
 
 router = APIRouter(prefix="/api/riders", tags=["Riders"])
 
@@ -16,7 +16,7 @@ router = APIRouter(prefix="/api/riders", tags=["Riders"])
 async def location(id: UUID, body: Point, request: Request, user: User):
     """The server clock determines freshness. Keep one indexed point per rider."""
     user.require("rider", id)
-    async with request.app.state.pool.connection() as conn:
+    async with single_statement(request.app.state.pool) as conn:
         return await one(
             conn,
             """
@@ -32,7 +32,7 @@ async def location(id: UUID, body: Point, request: Request, user: User):
 @router.get("/{id}/offers", response_model=Inbox)
 async def offers(id: UUID, request: Request, user: User):
     user.require("rider", id)
-    async with request.app.state.pool.connection() as conn:
+    async with single_statement(request.app.state.pool) as conn:
         rows = await many(
             conn,
             """
@@ -49,14 +49,16 @@ async def offers(id: UUID, request: Request, user: User):
 async def accept(id: UUID, offerId: UUID, request: Request, user: User):
     user.require("rider", id)
     async with request.app.state.pool.connection() as conn:
-        offer = await one(
-            conn, "SELECT order_id FROM offers WHERE id=%s AND rider_id=%s", (offerId, id)
+        # As in dispatch and cancellation, acquire the order lock first.
+        order = await one(
+            conn,
+            """SELECT o.id,o.status,o.rider_id,o.restaurant_id
+               FROM offers f JOIN orders o ON o.id=f.order_id
+               WHERE f.id=%s AND f.rider_id=%s FOR UPDATE OF o""",
+            (offerId, id),
         )
-        if not offer:
+        if not order:
             raise HTTPException(404, "Offer not found")
-        oid = offer["order_id"]
-        # Worker, acceptance and cancellation always acquire the order lock first.
-        order = await get_row(conn, oid, lock=True)
         if order["status"] != "READY" or order["rider_id"] is not None:
             raise HTTPException(409, "Order no longer available")
         # Lock the latest ping so movement and acceptance have a defined order.
@@ -71,28 +73,27 @@ async def accept(id: UUID, offerId: UUID, request: Request, user: User):
             (order["restaurant_id"], id, int(os.getenv("RADIUS_METERS", "5000"))),
         ):
             raise HTTPException(409, "Rider offline or outside dispatch radius")
-        won = await one(
-            conn,
-            """
-            UPDATE offers SET state='ASSIGNED'
-            WHERE id=%s AND state='OPEN' AND expires_at>clock_timestamp()
-            RETURNING id
-            """,
-            (offerId,),
-        )
-        if not won:
-            raise HTTPException(409, "Offer expired or withdrawn")
+        # Only a successful claim can change the order or its recovery deadline.
         row = await one(
             conn,
             """
-            UPDATE orders SET rider_id=%s,assigned_at=clock_timestamp() WHERE id=%s RETURNING *
+            WITH won AS (
+                UPDATE offers SET state='ASSIGNED'
+                WHERE id=%s AND state='OPEN' AND expires_at>clock_timestamp()
+                RETURNING order_id,rider_id
+            ), assigned AS (
+                UPDATE orders o SET rider_id=w.rider_id,assigned_at=clock_timestamp()
+                FROM won w WHERE o.id=w.order_id RETURNING o.*
+            ), monitored AS (
+                UPDATE jobs j SET due_at=a.assigned_at+%s,last_result='ASSIGNED'
+                FROM assigned a WHERE j.order_id=a.id RETURNING j.order_id
+            )
+            SELECT a.* FROM assigned a JOIN monitored m ON m.order_id=a.id
             """,
-            (id, oid),
+            (offerId, PICKUP_GRACE),
         )
-        await conn.execute(
-            "UPDATE jobs SET due_at=%s,last_result='ASSIGNED' WHERE order_id=%s",
-            (row["assigned_at"] + PICKUP_GRACE, oid),
-        )
+        if not row:
+            raise HTTPException(409, "Offer expired or withdrawn")
     return display(row)
 
 
