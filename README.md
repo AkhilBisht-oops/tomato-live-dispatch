@@ -2,6 +2,10 @@
 
 A FastAPI service for paid orders, nearby rider offers, live delivery tracking and grounded support. One Python codebase, PostgreSQL with PostGIS, and a durable job queue. The local demo needs no external API key.
 
+**Live evaluation API** · [Base URL](https://tomato-live-dispatch-sguv.onrender.com) · [Swagger UI](https://tomato-live-dispatch-sguv.onrender.com/docs) · [OpenAPI JSON](https://tomato-live-dispatch-sguv.onrender.com/openapi.json) · [Health](https://tomato-live-dispatch-sguv.onrender.com/health) · [Tracking page](https://tomato-live-dispatch-sguv.onrender.com/track/)
+
+Use synthetic data only. The free web service may need a minute to wake. The evaluation database is scheduled to expire on 24 January 2027. For the automated test hooks, use the service origin without `/docs` as the base URL.
+
 **Start with [the judge walkthrough](JUDGES.md)** for a two-minute explanation, an example race and questions to rehearse.
 
 [![Dispatch checks](https://github.com/AkhilBisht-oops/tomato-live-dispatch/actions/workflows/test.yml/badge.svg)](https://github.com/AkhilBisht-oops/tomato-live-dispatch/actions/workflows/test.yml)

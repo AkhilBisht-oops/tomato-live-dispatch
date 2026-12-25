@@ -117,6 +117,17 @@ The timer starts immediately before the READY request and stops when the rider c
 
 50,000 orders per day averages about 0.58 orders per second. Lunch peaks can be much higher. With 100 riders pinging every five seconds the intended average is 20 location writes per second. To claim production readiness, replay realistic peaks, run sustained tracking connections, measure queue age and tail latency, and test failures under load. A sleeping free service cannot promise 24-hour availability.
 
+## Hackathon verification
+
+[GitHub Actions for the evaluation build](https://github.com/AkhilBisht-oops/tomato-live-dispatch/actions/runs/51768819845) ran the test suite, the signed demo and both simulator sizes. A separate local Docker run with PostgreSQL limited to two cores recorded the following results.
+
+| Orders delivered | Unique assignments | Peak load per rider | Median READY to acceptance | 95th percentile |
+|---:|---:|---:|---:|---:|
+| 200 | 200 | 2 | 0.58 s | 0.91 s |
+| 300 | 300 | 2 | 0.49 s | 1.84 s |
+
+The [hosted API](https://tomato-live-dispatch-sguv.onrender.com/docs) was checked separately with synthetic orders on 25 December 2026. Checks covered a signed payment, edited payload and replay rejection, live ETA updates, both support questions, paired pickup and the per-actor support limit. The load figures above measure the local setup.
+
 ## What to show if challenged
 
 | Judge's question | Evidence to open |
