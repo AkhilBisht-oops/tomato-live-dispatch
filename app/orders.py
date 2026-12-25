@@ -26,6 +26,8 @@ def display(row):
         for k in ("id", "customer_id", "restaurant_id", "rider_id", "status", "total", "created_at")
     } | {
         "paid": row["paid_at"] is not None,
+        "ready_at": row["ready_at"],
+        "assigned_at": row["assigned_at"],
         "refund_status": refund,
         "refunded_at": row["refunded_at"],
     }
@@ -146,6 +148,31 @@ STEPS = {
 }
 
 
+async def release_slot(conn, order):
+    """Move one waiting job forward on a release. Only the worker can offer it."""
+    await conn.execute(
+        """
+        WITH released AS (
+            UPDATE offers SET state=%s
+            WHERE order_id=%s AND state IN ('OPEN','ASSIGNED') RETURNING rider_id
+        )
+        UPDATE jobs SET due_at=clock_timestamp()
+        WHERE order_id=(
+            SELECT j.order_id FROM jobs j JOIN orders o ON o.id=j.order_id
+            WHERE j.last_result='NO_RIDER_AVAILABLE' AND j.due_at>statement_timestamp()
+              AND o.restaurant_id=%s AND EXISTS (SELECT 1 FROM released)
+            ORDER BY o.ready_at,j.order_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+        )
+        RETURNING pg_notify('tomato_dispatch','')
+        """,
+        (
+            "DONE" if order["status"] == "DELIVERED" else "CANCELLED",
+            order["id"],
+            order["restaurant_id"],
+        ),
+    )
+
+
 @router.post("/{id}/refund", response_model=OrderView)
 async def confirm_refund(id: UUID, body: RefundConfirmation, user: User, request: Request):
     """Record an independently confirmed full refund. Never initiates a transfer."""
@@ -174,7 +201,14 @@ async def confirm_refund(id: UUID, body: RefundConfirmation, user: User, request
 async def change_status(id: UUID, body: Transition, user: User, request: Request):
     target = body.status
     async with request.app.state.pool.connection() as conn:
-        row = await get_row(conn, id, lock=True)
+        row = await one(
+            conn,
+            """SELECT customer_id, restaurant_id, rider_id, status, paid_at
+               FROM orders WHERE id=%s FOR UPDATE""",
+            (id,),
+        )
+        if not row:
+            raise HTTPException(404, "Order not found")
         if target == "CANCELLED":
             if user.role != "admin":
                 if user.role not in ("customer", "restaurant"):
@@ -196,27 +230,24 @@ async def change_status(id: UUID, body: Transition, user: User, request: Request
                 raise HTTPException(409, "Payment required before acceptance")
 
         # The column name only comes from the constant allow-list above.
-        row = await one(
-            conn,
-            f"""
+        update = f"""
             UPDATE orders SET status=%s, {field}=clock_timestamp()
-            WHERE id=%s RETURNING *
-            """,
-            (target, id),
-        )
+            WHERE id=%s RETURNING id,customer_id,restaurant_id,rider_id,status,total,
+                created_at,paid_at,refunded_at,ready_at,assigned_at
+        """
+        params = (target, id)
         if target == "READY":
-            # NOTIFY fires on commit. The job remains durable if no worker is listening.
-            await conn.execute(
-                "INSERT INTO jobs(order_id) VALUES(%s) RETURNING pg_notify('tomato_dispatch','')",
-                (id,),
-            )
-        if target in ("PICKED_UP", "CANCELLED", "DELIVERED"):
-            await conn.execute("DELETE FROM jobs WHERE order_id=%s", (id,))
+            # Commit the transition, queue entry and wake-up together.
+            update = f"""
+                WITH changed AS ({update}), queued AS (
+                    INSERT INTO jobs(order_id) SELECT id FROM changed
+                    RETURNING pg_notify('tomato_dispatch','')
+                ) SELECT * FROM changed
+            """
+        elif target in ("PICKED_UP", "CANCELLED"):
+            update = f"WITH removed AS (DELETE FROM jobs WHERE order_id=%s) {update}"
+            params = (id, target, id)
+        row = await one(conn, update, params)
         if target in ("CANCELLED", "DELIVERED"):
-            await conn.execute(
-                """
-                UPDATE offers SET state=%s WHERE order_id=%s AND state IN ('OPEN','ASSIGNED')
-                """,
-                ("DONE" if target == "DELIVERED" else "CANCELLED", id),
-            )
+            await release_slot(conn, row)
     return display(row)

@@ -1,18 +1,21 @@
+import asyncio
 import os
+import time
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from .auth import User
 from .db import many, one, single_statement
 from .dispatch import PICKUP_GRACE
-from .models import BatchPickup, Inbox, OrderView, Point
+from .models import BatchPickup, Inbox, LocationAck, OrderView, Point
 from .orders import display
 
 router = APIRouter(prefix="/api/riders", tags=["Riders"])
 
 
-@router.post("/{id}/location")
+@router.post("/{id}/location", response_model=LocationAck)
 async def location(id: UUID, body: Point, request: Request, user: User):
     """The server clock determines freshness. Keep one indexed point per rider."""
     user.require("rider", id)
@@ -29,20 +32,58 @@ async def location(id: UUID, body: Point, request: Request, user: User):
         )
 
 
-@router.get("/{id}/offers", response_model=Inbox)
-async def offers(id: UUID, request: Request, user: User):
-    user.require("rider", id)
-    async with single_statement(request.app.state.pool) as conn:
-        rows = await many(
+async def open_offers(pool, rider_id):
+    async with single_statement(pool) as conn:
+        return await many(
             conn,
             """
             SELECT id AS offer_id,order_id FROM offers
             WHERE rider_id=%s AND state='OPEN' AND expires_at>clock_timestamp()
             ORDER BY created_at
             """,
-            (id,),
+            (rider_id,),
         )
-    return {"offers": rows}
+
+
+@router.get("/{id}/offers", response_model=Inbox)
+async def offers(
+    id: UUID,
+    request: Request,
+    user: User,
+    wait_seconds: Annotated[int, Query(ge=0, le=10)] = 0,
+):
+    """Return open offers immediately, or wait up to 10 seconds for the first offer."""
+    user.require("rider", id)
+    state = request.app.state
+    if not wait_seconds:
+        return {"offers": await open_offers(state.pool, id)}
+
+    # Subscribe before reading so an offer cannot fall between the read and wait.
+    # No connection is checked out while the rider waits for a notification.
+    deadline = time.monotonic() + wait_seconds
+    key = f"offers:{id}"
+    flag = asyncio.Event()
+    state.updates.waiters[key].add(flag)
+    try:
+        while True:
+            flag.clear()
+            listening = state.updates.listening.is_set()
+            rows = await open_offers(state.pool, id)
+            remaining = deadline - time.monotonic()
+            valid_for = user.expires_at - time.time()
+            if valid_for <= 0:
+                raise HTTPException(401, "Token expired", headers={"WWW-Authenticate": "Bearer"})
+            if rows or remaining <= 0:
+                return {"offers": rows}
+            timeout = min(remaining, valid_for)
+            if not listening:
+                timeout = min(timeout, 0.5)
+            try:
+                await asyncio.wait_for(flag.wait(), timeout)
+            except TimeoutError:
+                pass  # Reconcile with the database on deadline or during reconnect.
+    finally:
+        state.updates.unsubscribe(key, flag)
 
 
 @router.post("/{id}/offers/{offerId}/accept", response_model=OrderView)

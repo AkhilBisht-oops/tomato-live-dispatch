@@ -1,16 +1,18 @@
 """Regression checks for the high-frequency request paths and worker wake-up."""
 
 import asyncio
+from datetime import datetime
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from app import auth as identity
+from app import riders as rider_api
 from app.db import make_pool, one, single_statement
 from app.main import app
 from scripts.client import auth, payment
-from tests.test_api import HOOK, path, place, rp, seed, step
+from tests.test_api import HOOK, offers, path, ping, place, race, ready, rp, seed, step, take
 
 pytestmark = pytest.mark.asyncio
 
@@ -72,3 +74,87 @@ async def test_commit_wakes_worker_and_leaves_a_durable_job(client):
         assert await one(conn, "SELECT 1 FROM jobs WHERE order_id=%s", (order["id"],))
         assert not await one(conn, "SELECT 1 FROM offers")
     assert (await client.get(path(order), headers=auth(buyer))).json()["status"] == "READY"
+
+
+def watch_inbox_read(monkeypatch):
+    read = asyncio.Event()
+    original = rider_api.open_offers
+
+    async def observed(pool, rider_id):
+        result = await original(pool, rider_id)
+        read.set()
+        return result
+
+    monkeypatch.setattr(rider_api, "open_offers", observed)
+    return read
+
+
+async def test_wait_for_offer_and_measure_real_assignment(client, monkeypatch):
+    buyers, shop, (rider, other) = await seed(client)
+    await ping(client, rider, 12.97)
+    url = rp(rider) + "/offers?wait_seconds=8"
+    assert (await client.get(url, headers=auth(other))).status_code == 403
+    assert (await client.get(url + "0", headers=auth(rider))).status_code == 422
+    assert await offers(client, rider) == []
+    order = await ready(client, buyers[0], shop)
+    await asyncio.wait_for(app.state.updates.listening.wait(), 3)
+    read = watch_inbox_read(monkeypatch)
+    pending = asyncio.create_task(client.get(url, headers=auth(rider)))
+    key = "offers:" + rider["id"]
+    try:
+        await asyncio.wait_for(read.wait(), 3)
+        assert not pending.done()
+        assert await race(1) == [True]
+        response = await asyncio.wait_for(pending, 2)
+        assert response.raise_for_status().json()["offers"] == await offers(client, rider)
+        (offer,) = response.json()["offers"]
+        assert offer["order_id"] == order["id"]
+        accepted = (await take(client, rider, offer)).raise_for_status().json()
+        assert datetime.fromisoformat(accepted["ready_at"]) <= datetime.fromisoformat(
+            accepted["assigned_at"]
+        )
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+    assert key not in app.state.updates.waiters
+
+
+async def test_empty_long_poll_timeout_and_cancellation_clean_up(client, monkeypatch):
+    _, _, (rider,) = await seed(client, 1)
+    prefix = rp(rider) + "/offers?wait_seconds="
+    key = "offers:" + rider["id"]
+    read = watch_inbox_read(monkeypatch)
+    waiting = asyncio.create_task(client.get(prefix + "8", headers=auth(rider)))
+    try:
+        await asyncio.wait_for(read.wait(), 3)
+        assert key in app.state.updates.waiters
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+    assert key not in app.state.updates.waiters
+    result = await client.get(prefix + "1", headers=auth(rider))
+    assert result.raise_for_status().json() == {"offers": []}
+    assert key not in app.state.updates.waiters
+
+
+@pytest.mark.parametrize("release", ["CANCELLED", "DELIVERED"])
+async def test_slot_release_requeues_oldest_without_inline_dispatch(client, release):
+    buyers, shop, (rider,) = await seed(client, 1, 1)
+    await ping(client, rider, 12.97)
+    first = await ready(client, buyers[0], shop)
+    await race(1)
+    (offer,) = await offers(client, rider)
+    if release == "DELIVERED":
+        (await take(client, rider, offer)).raise_for_status()
+        (await step(client, first, rider, "PICKED_UP")).raise_for_status()
+    oldest = await ready(client, buyers[1], shop)
+    await ready(client, buyers[1], shop)
+    await race(2)
+    async with app.state.pool.connection() as conn:
+        await conn.execute("UPDATE jobs SET due_at=now()+interval '1 minute'")
+    actor = rider if release == "DELIVERED" else shop
+    (await step(client, first, actor, release)).raise_for_status()
+    assert await offers(client, rider) == []
+    assert await race(1) == [True]
+    assert (await offers(client, rider))[0]["order_id"] == oldest["id"]
+    assert await race(1) == [False]

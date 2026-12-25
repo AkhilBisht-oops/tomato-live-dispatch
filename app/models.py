@@ -117,6 +117,13 @@ class OrderView(BaseModel):
     refund_status: Literal["NONE", "PENDING", "REFUNDED"]
     refunded_at: datetime | None
     created_at: datetime
+    ready_at: datetime | None
+    assigned_at: datetime | None
+
+
+class LocationAck(BaseModel):
+    rider_id: UUID
+    seen_at: datetime
 
 
 class Offer(BaseModel):

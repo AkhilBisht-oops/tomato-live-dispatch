@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     last_result text
 );
 CREATE INDEX IF NOT EXISTS due_jobs ON jobs(due_at);
+CREATE INDEX IF NOT EXISTS waiting_jobs ON jobs(due_at)
+    WHERE last_result='NO_RIDER_AVAILABLE';
 CREATE TABLE IF NOT EXISTS offers (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     order_id uuid NOT NULL REFERENCES orders,

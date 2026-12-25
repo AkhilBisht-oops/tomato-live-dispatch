@@ -27,6 +27,7 @@ class Updates:
     def __init__(self):
         self.waiters = defaultdict(set)
         self.dispatch_ready = asyncio.Event()
+        self.listening = asyncio.Event()
 
     def unsubscribe(self, key, flag):
         listeners = self.waiters[key]
@@ -42,13 +43,23 @@ class Updates:
                 ) as channel:
                     await channel.execute("LISTEN tomato_changes")
                     await channel.execute("LISTEN tomato_dispatch")
+                    await channel.execute("LISTEN tomato_offers")
+                    self.listening.set()
                     async for notice in channel.notifies():
                         if notice.channel == "tomato_dispatch":
                             self.dispatch_ready.set()
                             continue
-                        for flag in self.waiters.get(notice.payload, ()):
+                        key = notice.payload
+                        if notice.channel == "tomato_offers":
+                            key = "offers:" + key
+                        for flag in self.waiters.get(key, ()):
                             flag.set()
             except (psycopg.Error, OSError):
+                self.listening.clear()
+                # Long polls re-read their inbox while the channel reconnects.
+                for listeners in self.waiters.values():
+                    for flag in listeners:
+                        flag.set()
                 logging.getLogger(__name__).exception("Reconnecting to notification channel")
                 await asyncio.sleep(2)
 

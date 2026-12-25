@@ -56,6 +56,8 @@ The async worker is a separate task in the same service to keep hosting simple. 
 
 On Linux, uvloop runs the event loop and httptools parses HTTP. Repeated JWTs reuse up to 1,024 verified identities per process. The lookup key depends on the signing secret. Expiry and ownership are still checked on every request. Rider pings and inbox reads use one SQL statement each with autocommit, while acceptance and order transitions retain full transactions.
 
+The rider can wait for new offers with `GET /api/riders/{id}/offers?wait_seconds=8`. A committed offer wakes that rider immediately. The wait holds no database connection. The rider must still accept within 30 seconds. When a delivery frees a slot, the worker can retry a waiting order from the same restaurant immediately. Five seconds is a measured target for responsive riders with available capacity. The benchmark reports both network-inclusive time and the database time from READY to acceptance.
+
 ### 5. How does the nearest rider win?
 
 Read [riders.py](app/riders.py) and the `NEAREST` query in [dispatch.py](app/dispatch.py). Each ping overwrites the previous position for that rider. PostGIS stores a geographic point and uses a spatial index to narrow the radius search.

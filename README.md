@@ -40,6 +40,17 @@ The simulator creates 100 riders with two slots each and 200 paid orders. It sen
 
 The 300-order check uses the same 100 moving riders and a 120-second wall-clock limit. It creates the entire backlog before completing any deliveries. With all 200 slots occupied, one order per rider completes, allowing 100 more assignments. The final 200 orders are collected as 100 two-stop routes. The client checks every accepted order ID, each rider's concurrent load, both stops and all final statuses. These are accelerated synthetic deliveries.
 
+### Five-second assignment benchmark
+
+On an isolated evaluation deployment with the matching `WEBHOOK_SECRET`, run `python -m scripts.benchmark` from the project environment. The default target is localhost. Set `BASE_URL` to use your own warmed-up service. This creates persistent synthetic records. Allow at least 60 seconds between runs so previous riders go offline.
+
+The test schedules three orders per second from second 3 through second 102.67, sends GPS every five seconds and keeps all 200 slots occupied before releasing one per rider. All 300 orders must finish in 120 seconds. The scenario uses accelerated deliveries, and 300 authenticated readbacks follow the timed phase. The JSON report contains two measurements for each order.
+
+* The client measures time from starting the READY request through receiving the successful acceptance, including network and polling.
+* PostgreSQL records `ready_at` and `assigned_at` on the two state changes. The readback verifies those times and the assigned rider.
+
+The benchmark exits unsuccessfully if any assignment exceeds five seconds by either measure. It uses one pending inbox request per available rider with `wait_seconds=8` and a separate limit of 48 concurrent requests for other traffic. Run `python -m scripts.benchmark --poll` to compare the original 2.5-second polling schedule with 48 shared connections. Rider response time, connectivity and free capacity all affect the result.
+
 ### Python development and tests
 
 The local database in Compose is exposed at port 55437. With Python 3.13 on Windows, use the following commands. On Linux or macOS replace `.venv\Scripts\python.exe` with `.venv/bin/python`.
@@ -67,13 +78,13 @@ Each actor has `id` and `token`, and riders have `capacity`. In Swagger, click *
 | Method and path | Actor | Body or result |
 |---|---|---|
 | POST `/api/orders` | Customer | Include `Idempotency-Key` and the JSON below. Returns 201 with `id`, `status`, `total`, `paid`, actor IDs and creation time. |
-| GET `/api/orders/{id}` | Owner, restaurant, assigned rider or admin | Current order |
+| GET `/api/orders/{id}` | Owner, restaurant, assigned rider or admin | Current order including nullable `ready_at` and `assigned_at` |
 | PUT `/api/restaurants/{id}/menu/{item_id}` | Owning restaurant | Set a unit price with `{"price":90}` |
 | POST `/api/orders/{id}/refund` | Admin | Confirm an external full refund with `{"reference":"refund-42"}` |
 | POST `/api/payments/webhook` | Signed provider | Exact signature format below |
 | POST `/api/orders/{id}/status` | See transitions | `{"status":"ACCEPTED"}` |
 | POST `/api/riders/{id}/location` | That rider | `{"lat":17.386,"lng":78.4867}` every 5 seconds |
-| GET `/api/riders/{id}/offers` | That rider | `{"offers":[{"offer_id":"…","order_id":"…"}]}` |
+| GET `/api/riders/{id}/offers` | That rider | `{"offers":[{"offer_id":"…","order_id":"…"}]}`. Optional `wait_seconds` from 0 to 10, default 0. |
 | POST `/api/riders/{id}/offers/{offerId}/accept` | That rider | No body. Assigned order stays READY until pickup. |
 | POST `/api/riders/{id}/batch-pickup` | Assigned rider | `{"order_ids":["<uuid>","<uuid>"]}` returns two ordered stops and `distance_m` |
 | GET `/api/orders/{id}/track` | Customer who owns the order or admin | SSE stream |
@@ -119,6 +130,10 @@ Acceptance checks the latest GPS ping against both the 60-second freshness limit
 An example error is `{"error":{"code":409,"message":"Payment required before acceptance"}}`. Authentication failures use 401, permission failures 403, missing resources 404, state or key conflicts 409, and invalid inputs 422.
 
 ### Dispatch, batching and rate limits
+
+For low latency, call `GET /api/riders/{id}/offers?wait_seconds=8` while the rider has space. Existing offers return immediately. An empty inbox waits for a committed offer or returns an empty list on timeout. Reissue the request after handling the response and keep sending GPS in parallel. Requests without the parameter still return immediately. Each rider must explicitly accept the offer.
+
+The API registers a rider-specific event before reading the inbox. It releases the database connection during the wait. One shared listener receives PostgreSQL notifications and wakes that rider. The API verifies open offers against the database again before responding. A delivery or cancellation that frees a slot brings forward one waiting job for the same restaurant. Only the worker chooses a rider.
 
 * Dispatch runs outside the request. Committing a READY job wakes the in-process worker through PostgreSQL NOTIFY. A 250 ms fallback poll covers missed signals, worker restarts and expiry deadlines. The worker handles up to four due jobs in parallel. Each search starts with the nearest online rider with room inside the radius. An open offer reserves a slot for 30 seconds. After expiry the worker tries another rider, with a 60-second cooldown from offer creation for that order and rider.
 * A rider can use batch pickup after separately accepting two READY orders from one restaurant with destinations at most 1 km apart. The transaction locks both orders and picks both up or neither. The rider receives the shorter of the two straight-line routes. Deliver each stop via its normal status endpoint. The second customer's ETA includes travel via the first stop and one minute for handoff until that delivery completes. Customer streams omit other customers' coordinates and IDs.

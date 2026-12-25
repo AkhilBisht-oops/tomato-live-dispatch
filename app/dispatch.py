@@ -112,10 +112,11 @@ async def reserve_offer(conn, oid, restaurant_id):
             """
             WITH reserved AS (
                 INSERT INTO offers(order_id,rider_id,slot) VALUES(%s,%s,%s)
-                ON CONFLICT DO NOTHING RETURNING order_id,expires_at
+                ON CONFLICT DO NOTHING RETURNING order_id,rider_id,expires_at
             )
             UPDATE jobs j SET due_at=r.expires_at,last_result='OFFERED'
-            FROM reserved r WHERE j.order_id=r.order_id RETURNING j.order_id
+            FROM reserved r WHERE j.order_id=r.order_id
+            RETURNING pg_notify('tomato_offers',r.rider_id::text)
             """,
             (oid, candidate["rider_id"], candidate["slot"]),
         )
