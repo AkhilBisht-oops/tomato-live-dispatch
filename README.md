@@ -4,6 +4,8 @@ A FastAPI service for paid orders, nearby rider offers, live delivery tracking a
 
 **Start with [the judge walkthrough](JUDGES.md)** for a two-minute explanation, an example race and questions to rehearse.
 
+[![Dispatch checks](https://github.com/AkhilBisht-oops/tomato-live-dispatch/actions/workflows/test.yml/badge.svg)](https://github.com/AkhilBisht-oops/tomato-live-dispatch/actions/workflows/test.yml)
+
 ## Run locally
 
 Use Python 3.13 and Docker Desktop with Linux containers. Run these commands in this folder. Setup creates a local `.env` only if one does not exist.
@@ -17,6 +19,8 @@ docker compose exec api python -m scripts.demo
 Open [Swagger UI](http://127.0.0.1:8000/docs), [OpenAPI JSON](http://127.0.0.1:8000/openapi.json) or [health](http://127.0.0.1:8000/health). The API and database ports bind only to localhost. A first build requires internet access to fetch images and packages. Give the API a few seconds to finish startup before running the demo.
 
 The demo submits a real order twice, checks unpaid rejection, signs a mock payment, drives the restaurant and rider, consumes the live stream, asks both support questions and completes delivery. The second submission must have the original ID. No credentials are printed.
+
+Open the [delivery tracker](http://127.0.0.1:8000/track/) to preview the route display. To track a live order, create actors and place an order through Swagger, then enter its ID and the customer's bearer token in the tracker. It plots the restaurant, rider and destination locally using GPS coordinates. The sample is labelled Preview. The page keeps the token out of URLs and browser storage.
 
 ```powershell
 docker compose exec api python -m scripts.simulate
@@ -55,6 +59,8 @@ Each actor has `id` and `token`, and riders have `capacity`. In Swagger, click *
 |---|---|---|
 | POST `/api/orders` | Customer | Include `Idempotency-Key` and the JSON below. Returns 201 with `id`, `status`, `total`, `paid`, actor IDs and creation time. |
 | GET `/api/orders/{id}` | Owner, restaurant, assigned rider or admin | Current order |
+| PUT `/api/restaurants/{id}/menu/{item_id}` | Owning restaurant | Set a unit price with `{"price":90}` |
+| POST `/api/orders/{id}/refund` | Admin | Confirm an external full refund with `{"reference":"refund-42"}` |
 | POST `/api/payments/webhook` | Signed provider | Exact signature format below |
 | POST `/api/orders/{id}/status` | See transitions | `{"status":"ACCEPTED"}` |
 | POST `/api/riders/{id}/location` | That rider | `{"lat":17.386,"lng":78.4867}` every 5 seconds |
@@ -63,6 +69,8 @@ Each actor has `id` and `token`, and riders have `capacity`. In Swagger, click *
 | GET `/api/orders/{id}/track` | Customer who owns the order or admin | SSE stream |
 | POST `/api/support/ask` | Owner or admin | `{"order_id":"…","question":"Why is it late?"}` |
 | GET `/api/admin/delays` | Admin | Counts by reason across active orders |
+| GET `/api/admin/dispatch` | Admin | Pending orders, pickups, due jobs, queue lag, no-rider searches, expired offers and abandoned pickups |
+| GET `/api/admin/refunds` | Admin | Oldest 100 paid cancellations waiting for a refund |
 | GET `/health` | Public | Database connectivity and background task status |
 
 Example order body, with the actual restaurant UUID substituted.
@@ -70,12 +78,14 @@ Example order body, with the actual restaurant UUID substituted.
 ```json
 {
   "restaurant_id":"c11e52f2-0747-4c53-8b24-34d4c81777c7",
-  "items":[{"name":"Dosa","quantity":2,"price":90}],
+  "items":[{"item_id":"dosa","name":"Dosa","quantity":2,"price":90}],
   "delivery_location":{"lat":17.403,"lng":78.4867}
 }
 ```
 
-The evaluation API accepts a positive `total` instead of priced items. Amounts are in the same currency units for both endpoints, with up to two decimals. The database uses fixed-point numbers. A supplied total must match fully priced items. A real checkout would use a trusted menu and provider. Never use the public evaluation secret for real transactions.
+Every basket item needs a price. A supplied total must match the sum of quantity times price. Amounts use the same currency units and up to two decimals. Retries with `100`, `100.0` and `"100.00"` share a fingerprint, including for unit prices. Changing a quantity or item still conflicts.
+
+With `ENABLE_EVAL=true`, a total alone is also accepted. With evaluation disabled, each item needs an `item_id` and the price must match the restaurant's saved menu. For the example above, the restaurant first sends `PUT /api/restaurants/{id}/menu/dosa` with `{"price":90}`. Replaying an existing order preserves its original price after menu changes. Production actor provisioning and a real provider are outside the demo. Never use the evaluation secret for real transactions.
 
 ### Payment and state
 
@@ -90,7 +100,11 @@ The body is `{"id":"evt-1","type":"payment.succeeded","data":{"order_id":"…","
 | PLACED | CANCELLED | Customer, owning restaurant or admin |
 | ACCEPTED or READY | CANCELLED | Owning restaurant or admin, withdrawing open or assigned offers |
 
-Cancellation policy is a project decision because the brief leaves the cutoffs open. A cancellation does not process refunds. Delivered and cancelled orders are terminal. Admin tokens are issued only from the trusted server command `docker compose exec api python run.py admin`. Keep the printed token private.
+Paid cancellations automatically appear in the admin refund queue, including existing paid cancellations on upgrade. The order shows `refund_status=PENDING`. Complete the full refund with the provider, then record its unique reference using the admin confirmation endpoint. A replay with the same reference returns the original confirmation time. The order stays CANCELLED, `paid` records the historical payment and `refund_status` becomes REFUNDED. Unpaid cancellations show NONE. This service tracks refunds and does not transfer funds. Admin tokens are issued by `docker compose exec api python run.py admin`. Keep the printed token private.
+
+### Rider recovery
+
+Acceptance checks the latest GPS ping against both the 60-second freshness limit and the restaurant radius. A READY assignment keeps its job until pickup. The worker gives the rider two minutes from acceptance or their last ping, whichever is later. After that it withdraws the assignment, frees the slot, and searches again. The former rider loses pickup rights. A successful pickup ends automatic recovery to avoid a second collection. On upgrade, startup restores missing monitoring jobs for READY assignments.
 
 An example error is `{"error":{"code":409,"message":"Payment required before acceptance"}}`. Authentication failures use 401, permission failures 403, missing resources 404, state or key conflicts 409, and invalid inputs 422.
 
@@ -100,13 +114,19 @@ An example error is `{"error":{"code":409,"message":"Payment required before acc
 curl.exe -N -H "Authorization: Bearer <customer-token>" http://127.0.0.1:8000/api/orders/<order-id>/track
 ```
 
-Each SSE `data:` line is JSON with `order_id`, `status`, `rider_id`, `rider_location`, `distance_m` and `eta_minutes`. The first event is a snapshot. After assignment, committed pings and status changes wake listeners. Five-second keepalives also reconcile missed notifications. Reconnect to obtain current state. Intermediate updates may coalesce. Use streaming fetch for browser clients that need Authorization headers.
+Each SSE `data:` line is JSON with `order_id`, `status`, `rider_id`, `restaurant_location`, `delivery_location`, `rider_location`, `distance_m` and `eta_minutes`. The first event is a snapshot. After assignment, committed pings and status changes wake listeners. Five-second keepalives also reconcile missed notifications. Reconnect to obtain current state. Intermediate updates may coalesce. Use streaming fetch for browser clients that need Authorization headers.
 
 ETA is a straight-line estimate at 20 km/h. Before pickup it includes the trip to the restaurant and two minutes for collection. A missing or stale position yields a null ETA. The terminal event closes the stream and hides location. No traffic or road-routing claims are made.
 
 Support uses a small local multinomial Naive Bayes classifier trained on examples in [support.py](app/support.py). The intent selects tracking or tracking plus delay analysis. The response is assembled from authenticated tool results. The model does not generate order facts. Delay categories are `RESTAURANT_DELAY`, `NO_RIDER_AVAILABLE`, `OFFER_TIMEOUT`, `PICKUP_DELAY`, `DELIVERY_DELAY` and `UNKNOWN`. These are operating rules, not evidence of a particular traffic or restaurant incident.
 
-## Runtime and future free deployment
+Payment and refund questions such as “Where is my refund?” use the authenticated order record. The service reports whether a payment or refund was recorded and avoids guessing bank processing times.
+
+## Runtime and deployment checks
+
+Use separate databases and secrets for evaluation and production. On first startup after this upgrade, the service records the configured `ENABLE_EVAL` mode in the database schema. Verify the setting before connecting to existing data. A later mismatch stops startup. Set the same mode on the API, worker and admin command. Stop old workers before upgrading so all processes follow the same assignment rules.
+
+The [CI workflow](.github/workflows/test.yml) runs the database tests, Docker build, smoke checks, demo and simulation on pushes and pull requests. Run `python -m scripts.smoke` for read-only checks on a running service. Set `BASE_URL` to check a deployed URL. Run the demo and simulation only against evaluation data.
 
 | Setting | Meaning |
 |---|---|

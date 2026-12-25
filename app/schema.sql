@@ -1,10 +1,17 @@
--- v1. Run on an empty database or re-run safely at startup.
+-- Run on an empty database or re-run safely at startup.
 CREATE EXTENSION IF NOT EXISTS postgis;
 
 CREATE TABLE IF NOT EXISTS actors (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     role text NOT NULL CHECK (role IN ('restaurant','rider','customer','admin')),
     home geography(Point,4326) NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS menu_prices (
+    restaurant_id uuid REFERENCES actors,
+    item_id text CHECK (length(item_id) BETWEEN 1 AND 200),
+    price numeric(14,2) NOT NULL CHECK (price > 0),
+    PRIMARY KEY (restaurant_id,item_id)
 );
 
 -- Each physical capacity unit has an address. A rider with capacity 2 has slots 1 and 2.
@@ -44,6 +51,12 @@ CREATE TABLE IF NOT EXISTS orders (
     CHECK(status NOT IN ('PICKED_UP','DELIVERED') OR rider_id IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS customer_orders ON orders(customer_id, created_at DESC);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS refunded_at timestamptz;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS refund_reference text;
+CREATE UNIQUE INDEX IF NOT EXISTS one_refund_reference ON orders(refund_reference)
+    WHERE refund_reference IS NOT NULL;
+CREATE INDEX IF NOT EXISTS pending_refunds ON orders(finished_at)
+    WHERE status='CANCELLED' AND paid_at IS NOT NULL AND refunded_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS payments (
     event_id text PRIMARY KEY,
@@ -73,6 +86,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_live_offer ON offers(order_id)
 CREATE UNIQUE INDEX IF NOT EXISTS one_load_per_slot ON offers(rider_id,slot)
     WHERE state IN ('OPEN','ASSIGNED');
 CREATE INDEX IF NOT EXISTS offer_history ON offers(order_id, rider_id, created_at DESC);
+ALTER TABLE offers ADD COLUMN IF NOT EXISTS abandoned_at timestamptz;
+
+-- Older versions deleted the job on acceptance. Resume monitoring those riders too.
+INSERT INTO jobs(order_id,last_result)
+SELECT id,'ASSIGNED' FROM orders WHERE status='READY' AND rider_id IS NOT NULL
+ON CONFLICT DO NOTHING;
 
 -- PostgreSQL delivers NOTIFY after commit. A rolled-back change never reaches tracking.
 CREATE OR REPLACE FUNCTION signal_tracking() RETURNS trigger LANGUAGE plpgsql AS $$

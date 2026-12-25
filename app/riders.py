@@ -1,9 +1,11 @@
+import os
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request
 
 from .auth import User
 from .db import many, one
+from .dispatch import PICKUP_GRACE
 from .models import Inbox, OrderView, Point
 from .orders import display, get_row
 
@@ -57,19 +59,29 @@ async def accept(id: UUID, offerId: UUID, request: Request, user: User):
         order = await get_row(conn, oid, lock=True)
         if order["status"] != "READY" or order["rider_id"] is not None:
             raise HTTPException(409, "Order no longer available")
+        # Lock the latest ping so movement and acceptance have a defined order.
+        if not await one(
+            conn,
+            """
+            SELECT 1 FROM positions p JOIN actors shop ON shop.id=%s
+            WHERE p.rider_id=%s AND p.seen_at>clock_timestamp()-interval '60 seconds'
+              AND ST_DWithin(p.point,shop.home,%s)
+            FOR UPDATE OF p
+            """,
+            (order["restaurant_id"], id, int(os.getenv("RADIUS_METERS", "5000"))),
+        ):
+            raise HTTPException(409, "Rider offline or outside dispatch radius")
         won = await one(
             conn,
             """
             UPDATE offers SET state='ASSIGNED'
             WHERE id=%s AND state='OPEN' AND expires_at>clock_timestamp()
-              AND EXISTS (SELECT 1 FROM positions WHERE rider_id=%s
-                          AND seen_at>clock_timestamp()-interval '60 seconds')
             RETURNING id
             """,
-            (offerId, id),
+            (offerId,),
         )
         if not won:
-            raise HTTPException(409, "Offer expired, withdrawn or rider offline")
+            raise HTTPException(409, "Offer expired or withdrawn")
         row = await one(
             conn,
             """
@@ -77,5 +89,8 @@ async def accept(id: UUID, offerId: UUID, request: Request, user: User):
             """,
             (id, oid),
         )
-        await conn.execute("DELETE FROM jobs WHERE order_id=%s", (oid,))
+        await conn.execute(
+            "UPDATE jobs SET due_at=%s,last_result='ASSIGNED' WHERE order_id=%s",
+            (row["assigned_at"] + PICKUP_GRACE, oid),
+        )
     return display(row)

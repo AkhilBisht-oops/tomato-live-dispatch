@@ -25,6 +25,21 @@ def make_pool():
 async def initialize(pool):
     async with pool.connection() as conn:
         await conn.execute("SELECT pg_advisory_xact_lock(9481009)")
+        # Bind each schema to one mode, including for a separately deployed worker.
+        await conn.execute(
+            """CREATE TABLE IF NOT EXISTS deployment_mode (
+                singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+                evaluation boolean NOT NULL
+            )"""
+        )
+        evaluation = enabled("ENABLE_EVAL")
+        await conn.execute(
+            "INSERT INTO deployment_mode(evaluation) VALUES(%s) ON CONFLICT DO NOTHING",
+            (evaluation,),
+        )
+        mode = await one(conn, "SELECT evaluation FROM deployment_mode")
+        if mode["evaluation"] != evaluation:
+            raise RuntimeError("Use separate databases for evaluation and production")
         await conn.execute(Path(__file__).with_name("schema.sql").read_text(encoding="utf8"))
 
 

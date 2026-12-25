@@ -3,12 +3,14 @@
 import asyncio
 import logging
 import os
+from datetime import timedelta
 
 from psycopg import Error
 
 from .db import initialize, make_pool, one
 
 log = logging.getLogger("tomato.dispatch")
+PICKUP_GRACE = timedelta(minutes=2)
 
 # Rediscovery after a full pass favors the least recently tried rider.
 # Lock one physical slot instead of serializing all riders in a city.
@@ -33,14 +35,42 @@ NEAREST = """
 """
 
 
+async def check_assignment(conn, job):
+    """Keep a READY assignment while the rider is reporting. The order is locked first."""
+    position = await one(
+        conn, "SELECT seen_at FROM positions WHERE rider_id=%s FOR UPDATE", (job["rider_id"],)
+    )
+    last_seen = max(job["assigned_at"], position["seen_at"]) if position else job["assigned_at"]
+    deadline = last_seen + PICKUP_GRACE
+    if await one(
+        conn,
+        """UPDATE jobs SET due_at=%s WHERE order_id=%s AND %s>clock_timestamp()
+           RETURNING order_id""",
+        (deadline, job["id"], deadline),
+    ):
+        return True
+
+    # Release the slot and remove the old rider's pickup rights in the same transaction.
+    await conn.execute(
+        """UPDATE offers SET state='CANCELLED', abandoned_at=clock_timestamp()
+           WHERE order_id=%s AND state='ASSIGNED'""",
+        (job["id"],),
+    )
+    await conn.execute(
+        "UPDATE orders SET rider_id=NULL, assigned_at=NULL WHERE id=%s", (job["id"],)
+    )
+    return False
+
+
 async def dispatch_one(pool):
     """Handle one due order. On crash PostgreSQL rolls back and unlocks it."""
     async with pool.connection() as conn:
         job = await one(
             conn,
             """
-            SELECT o.id,o.restaurant_id FROM jobs j JOIN orders o ON o.id=j.order_id
-            WHERE j.due_at <= statement_timestamp() AND o.status='READY' AND o.rider_id IS NULL
+            SELECT o.id,o.restaurant_id,o.rider_id,o.assigned_at
+            FROM jobs j JOIN orders o ON o.id=j.order_id
+            WHERE j.due_at <= statement_timestamp() AND o.status='READY'
             ORDER BY j.due_at,j.order_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED
             """,
         )
@@ -52,6 +82,8 @@ async def dispatch_one(pool):
             conn, "SELECT 1 FROM jobs WHERE order_id=%s AND due_at<=clock_timestamp()", (oid,)
         ):
             return False
+        if job["rider_id"] and await check_assignment(conn, job):
+            return True
         await conn.execute(
             """
             UPDATE offers SET state='EXPIRED'

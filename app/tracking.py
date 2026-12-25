@@ -26,6 +26,12 @@ class Updates:
     def __init__(self):
         self.waiters = defaultdict(set)
 
+    def unsubscribe(self, key, flag):
+        listeners = self.waiters[key]
+        listeners.discard(flag)
+        if not listeners:
+            del self.waiters[key]
+
     async def listen(self):
         while True:
             try:
@@ -47,6 +53,8 @@ async def snapshot(pool, oid, user):
             conn,
             """
             SELECT o.id AS order_id,o.status,o.customer_id,o.rider_id,p.seen_at,
+                   ST_Y(r.home::geometry) AS shop_lat, ST_X(r.home::geometry) AS shop_lng,
+                   ST_Y(o.destination::geometry) AS dest_lat, ST_X(o.destination::geometry) AS dest_lng,
                    p.seen_at > statement_timestamp()-interval '60 seconds' AS online,
                    ST_Y(p.point::geometry) AS lat, ST_X(p.point::geometry) AS lng,
                    CASE WHEN o.status='PICKED_UP' THEN ST_Distance(p.point,o.destination)
@@ -67,6 +75,8 @@ async def snapshot(pool, oid, user):
         "order_id": row["order_id"],
         "status": row["status"],
         "rider_id": row["rider_id"],
+        "restaurant_location": {"lat": row["shop_lat"], "lng": row["shop_lng"]},
+        "delivery_location": {"lat": row["dest_lat"], "lng": row["dest_lng"]},
         "rider_location": {"lat": row["lat"], "lng": row["lng"], "seen_at": row["seen_at"]}
         if active
         else None,
@@ -82,16 +92,20 @@ async def snapshot(pool, oid, user):
 async def stream(request, oid, user, first):
     state = request.app.state
     flag = asyncio.Event()
-    keys = {str(oid)}
-    state.updates.waiters[str(oid)].add(flag)
+    keys = set()
     previous = None
     current = first
     try:
         while True:
+            # After reassignment only the new rider's pings should wake this stream.
+            wanted = {str(oid)}
             if current["rider_id"]:
-                key = str(current["rider_id"])
-                keys.add(key)
+                wanted.add(str(current["rider_id"]))
+            for key in keys - wanted:
+                state.updates.unsubscribe(key, flag)
+            for key in wanted - keys:
                 state.updates.waiters[key].add(flag)
+            keys = wanted
             if current != previous:
                 yield "data: " + json.dumps(jsonable_encoder(current)) + "\n\n"
             else:
@@ -109,10 +123,7 @@ async def stream(request, oid, user, first):
             current = await snapshot(state.pool, oid, user)
     finally:
         for key in keys:
-            listeners = state.updates.waiters[key]
-            listeners.discard(flag)
-            if not listeners:
-                del state.updates.waiters[key]
+            state.updates.unsubscribe(key, flag)
 
 
 @router.get(

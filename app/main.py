@@ -2,13 +2,15 @@ import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 
-from . import auth, dispatch, orders, payments, riders, support, tracking
+from . import auth, dispatch, operations, orders, payments, riders, support, tracking
 from .db import enabled, initialize, make_pool
 
 
@@ -43,8 +45,10 @@ app = FastAPI(
     description="Use evaluation actors for demo JWTs. Pay before restaurant acceptance. "
     "Track an order with a streaming HTTP client.",
 )
-for module in (auth, orders, payments, riders, tracking, support):
+for module in (auth, orders, payments, riders, tracking, support, operations):
     app.include_router(module.router)
+
+app.mount("/track", StaticFiles(directory=Path(__file__).with_name("static"), html=True))
 
 
 def error(code, message, headers=None):

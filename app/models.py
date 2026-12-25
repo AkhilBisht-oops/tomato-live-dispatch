@@ -22,13 +22,17 @@ class Actors(BaseModel):
     rider_capacity: int = Field(2, ge=1, le=20, strict=True)
 
 
+class MenuPrice(BaseModel):
+    price: Money
+
+
 class Item(BaseModel):
     name: str | None = Field(None, max_length=200)
     item_id: str | int | None = None
     quantity: int = Field(
         1, ge=1, le=1000, strict=True, validation_alias=AliasChoices("quantity", "qty")
     )
-    price: Money | None = Field(None, validation_alias=AliasChoices("price", "unit_price"))
+    price: Money = Field(validation_alias=AliasChoices("price", "unit_price"))
 
 
 class NewOrder(BaseModel):
@@ -44,7 +48,7 @@ class NewOrder(BaseModel):
 
     @model_validator(mode="after")
     def pricing(self):
-        if self.items and all(i.price is not None for i in self.items):
+        if self.items:
             computed = sum(i.price * i.quantity for i in self.items)
             if computed >= 10**12 or self.total is not None and self.total != computed:
                 raise ValueError("Item prices and total do not match or exceed the limit")
@@ -56,6 +60,10 @@ class NewOrder(BaseModel):
 
 class Transition(BaseModel):
     status: Literal["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"]
+
+
+class RefundConfirmation(BaseModel):
+    reference: str = Field(min_length=1, max_length=200, pattern=r"^\S+$")
 
 
 class PaymentData(BaseModel):
@@ -102,6 +110,8 @@ class OrderView(BaseModel):
     status: str
     total: float
     paid: bool
+    refund_status: Literal["NONE", "PENDING", "REFUNDED"]
+    refunded_at: datetime | None
     created_at: datetime
 
 

@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Request
 from .auth import User
 from .db import many, one
 from .models import Question
+from .orders import display, get_row
 from .tracking import snapshot
 
 router = APIRouter(tags=["Support"])
@@ -27,6 +28,11 @@ EXAMPLES = {
         "has my food been picked up yet",
         "when is the driver coming",
         "where has my rider reached",
+        "how many minutes until delivery",
+        "show delivery progress",
+        "is the courier on the way",
+        "has the restaurant accepted my order",
+        "who is picking up my food",
     ],
     "delay": [
         "why is it late",
@@ -39,6 +45,11 @@ EXAMPLES = {
         "is my delivery running late",
         "what caused the delay",
         "stuck for a long time",
+        "why is my courier not moving",
+        "what is holding up delivery",
+        "how come my food is overdue",
+        "why has nobody picked up my food yet",
+        "my meal still has not arrived",
     ],
 }
 
@@ -52,7 +63,12 @@ VOCAB = set().union(*COUNTS.values())
 
 
 def intent(question):
-    features = [w for w in words(question) if w in VOCAB]
+    tokens = words(question)
+    if {"refund", "refunded", "payment", "paid", "charged"}.intersection(
+        tokens
+    ) or "money back" in question.lower():
+        return "payment"
+    features = [w for w in tokens if w in VOCAB]
     if not set(features).intersection(
         {
             "where",
@@ -73,6 +89,15 @@ def intent(question):
             "picked",
             "far",
             "reached",
+            "minutes",
+            "progress",
+            "courier",
+            "accepted",
+            "picking",
+            "moving",
+            "holding",
+            "overdue",
+            "arrived",
         }
     ):
         return "unknown"
@@ -137,8 +162,23 @@ async def ask(body: Question, request: Request, user: User):
         reason, detail = await delay_tool(pool, body.order_id, user)
         answer += " " + detail
         calls.append("classify_delay")
+    elif route == "payment":
+        async with pool.connection() as conn:
+            order = display(await get_row(conn, body.order_id))
+        if user.role != "admin":
+            user.require("customer", order["customer_id"])
+        answer = f"Order status is {order['status']}."
+        if not order["paid"]:
+            answer += " No successful payment has been recorded."
+        elif order["refund_status"] == "PENDING":
+            answer += " Payment was received. A full refund is pending confirmation."
+        elif order["refund_status"] == "REFUNDED":
+            answer += " A full refund has been confirmed."
+        else:
+            answer += " Payment was received. No refund is pending."
+        calls.append("get_payment_status")
     elif route == "unknown":
-        answer += " I can answer tracking and delay questions."
+        answer += " I can answer tracking, delay, payment and refund questions."
     return {"answer": answer, "tracking": info, "delay_reason": reason, "tool_calls": calls}
 
 

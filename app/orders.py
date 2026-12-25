@@ -2,24 +2,68 @@
 
 import hashlib
 import json
+from decimal import Decimal
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request
+from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
 from .auth import User
-from .db import one
-from .models import NewOrder, OrderView, Transition
+from .db import enabled, many, one
+from .models import NewOrder, OrderView, RefundConfirmation, Transition
 
 router = APIRouter(prefix="/api/orders", tags=["Orders"])
 
 
 def display(row):
+    refund = "NONE"
+    if row["status"] == "CANCELLED" and row["paid_at"]:
+        refund = "REFUNDED" if row["refunded_at"] else "PENDING"
     return {
         k: row[k]
         for k in ("id", "customer_id", "restaurant_id", "rider_id", "status", "total", "created_at")
-    } | {"paid": row["paid_at"] is not None}
+    } | {
+        "paid": row["paid_at"] is not None,
+        "refund_status": refund,
+        "refunded_at": row["refunded_at"],
+    }
+
+
+def fingerprint(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def legacy_retry(row, data):
+    """Before normalization, prices retained their original decimal scale in JSONB."""
+    if row["total"] != Decimal(data["total"]) or len(row["items"]) != len(data["items"]):
+        return False
+    for old, new in zip(row["items"], data["items"], strict=True):
+        if old["price"] is None or old | {"price": format(Decimal(old["price"]), ".2f")} != new:
+            return False
+    # Preserve every non-money field, including whether the location was supplied.
+    total = data["total"]
+    while True:
+        if fingerprint(data | {"items": row["items"], "total": total}) == row["fingerprint"]:
+            return True
+        if "." not in total or not total.endswith("0"):
+            return False
+        total = total[:-1].rstrip(".")
+
+
+async def check_menu(conn, body):
+    if not body.items or any(item.item_id is None for item in body.items):
+        raise HTTPException(422, "Each order requires menu items with item_id")
+    rows = await many(
+        conn,
+        """SELECT item_id,price FROM menu_prices
+           WHERE restaurant_id=%s AND item_id=ANY(%s) FOR SHARE""",
+        (body.restaurant_id, [str(item.item_id) for item in body.items]),
+    )
+    prices = {row["item_id"]: row["price"] for row in rows}
+    if any(prices.get(str(item.item_id)) != item.price for item in body.items):
+        raise HTTPException(409, "Unknown menu item or price has changed")
 
 
 async def get_row(conn, order_id, *, lock=False):
@@ -39,7 +83,11 @@ async def place(
 ):
     user.require("customer")
     data = body.model_dump(mode="json")
-    fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    # Normalize every money field before hashing, including computed basket totals.
+    data["total"] = format(body.total, ".2f")
+    for item, source in zip(data["items"], body.items, strict=True):
+        item["price"] = format(source.price, ".2f")
+    digest = fingerprint(data)
     point = body.delivery_location
     async with request.app.state.pool.connection() as conn:
         if not await one(
@@ -58,7 +106,7 @@ async def place(
             (
                 body.restaurant_id,
                 idempotency_key,
-                fingerprint,
+                digest,
                 body.total,
                 Jsonb(data["items"]),
                 point.lng if point else None,
@@ -66,13 +114,16 @@ async def place(
                 user.id,
             ),
         )
+        if row and not enabled("ENABLE_EVAL"):
+            # An exception rolls back the insert. Replays retain the original menu price.
+            await check_menu(conn, body)
         if not row:
             row = await one(
                 conn,
                 "SELECT * FROM orders WHERE customer_id=%s AND idem=%s",
                 (user.id, idempotency_key),
             )
-            if not row or row["fingerprint"] != fingerprint:
+            if not row or (row["fingerprint"] != digest and not legacy_retry(row, data)):
                 raise HTTPException(409, "Idempotency key previously used with different data")
     return display(row)
 
@@ -93,6 +144,30 @@ STEPS = {
     "PICKED_UP": ("READY", "rider", "picked_at"),
     "DELIVERED": ("PICKED_UP", "rider", "finished_at"),
 }
+
+
+@router.post("/{id}/refund", response_model=OrderView)
+async def confirm_refund(id: UUID, body: RefundConfirmation, user: User, request: Request):
+    """Record an independently confirmed full refund. Never initiates a transfer."""
+    user.require("admin")
+    async with request.app.state.pool.connection() as conn:
+        row = await get_row(conn, id, lock=True)
+        if row["status"] != "CANCELLED" or not row["paid_at"]:
+            raise HTTPException(409, "Only paid cancellations can be refunded")
+        if row["refund_reference"]:
+            if row["refund_reference"] != body.reference:
+                raise HTTPException(409, "Refund already confirmed")
+            return display(row)
+        try:
+            row = await one(
+                conn,
+                """UPDATE orders SET refunded_at=clock_timestamp(), refund_reference=%s
+                   WHERE id=%s RETURNING *""",
+                (body.reference, id),
+            )
+        except UniqueViolation:
+            raise HTTPException(409, "Refund reference already used") from None
+    return display(row)
 
 
 @router.post("/{id}/status", response_model=OrderView)
@@ -131,8 +206,9 @@ async def change_status(id: UUID, body: Transition, user: User, request: Request
         )
         if target == "READY":
             await conn.execute("INSERT INTO jobs(order_id) VALUES(%s)", (id,))
-        if target in ("CANCELLED", "DELIVERED"):
+        if target in ("PICKED_UP", "CANCELLED", "DELIVERED"):
             await conn.execute("DELETE FROM jobs WHERE order_id=%s", (id,))
+        if target in ("CANCELLED", "DELIVERED"):
             await conn.execute(
                 """
                 UPDATE offers SET state=%s WHERE order_id=%s AND state IN ('OPEN','ASSIGNED')

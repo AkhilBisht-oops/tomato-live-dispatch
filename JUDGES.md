@@ -32,6 +32,8 @@ Read [payments.py](app/payments.py). The provider signs the timestamp and exact 
 
 A successful payment sets `paid_at`. The owning restaurant can now move PLACED to ACCEPTED. A rider accepting a delivery offer is a different operation, which happens later while the order is READY.
 
+A paid cancellation creates a pending refund in the admin queue. An admin can confirm a full refund using a unique provider reference. This demo tracks the confirmation without moving money.
+
 ### 4. Why is the queue in PostgreSQL?
 
 Read `change_status` in [orders.py](app/orders.py), then `dispatch_one` in [dispatch.py](app/dispatch.py).
@@ -78,7 +80,11 @@ Imagine rider C has two numbered bag spaces. Slot 1 already holds food. Orders X
 
 For two simultaneous accepts, both requests must lock the order. The second sees the first assignment after the lock is released and returns 409. Cancellation takes the same lock. These rules work across Python processes because the database owns the locks.
 
+Acceptance also rechecks the rider's current distance and GPS freshness. If a rider stops reporting for two minutes before pickup, the worker releases their slot and searches again. Pickup and recovery lock the same order. If pickup wins, the job is removed. If recovery wins, the old rider can no longer pick up the order.
+
 ### 7. How does the customer see motion?
+
+Open the [tracker](http://127.0.0.1:8000/track/) for a sample or connect an active order with its customer token. The diagram scales to the actual coordinates and shows straight-line distances.
 
 Read [tracking.py](app/tracking.py). Server-Sent Events keep an HTTP response open. The customer gets a snapshot immediately. PostgreSQL sends a notification after each committed change, and the API wakes the appropriate stream. One shared listener handles notifications per API process. Reconnecting returns the latest state.
 
@@ -113,6 +119,8 @@ The timer starts immediately before the READY request and stops when the rider c
 | What if 24 workers race for six slots? | `test_parallel_workers_and_acceptance` in [test_api.py](tests/test_api.py) |
 | Does a 30-second timeout survive a worker restart? | [test_worker.py](tests/test_worker.py) uses real elapsed time |
 | What if cancellation and acceptance overlap? | [test_consistency.py](tests/test_consistency.py) checks the slot becomes available |
+| What if a rider disappears before pickup? | [test_recovery.py](tests/test_recovery.py) covers reassignment and races with pickup |
+| Can I change menu prices or confirm a refund twice? | [test_checkout.py](tests/test_checkout.py) checks ownership, prices and duplicate confirmations |
 | Can a stranger track this order? | `test_contract_and_permissions` in [test_api.py](tests/test_api.py) |
 | How do you know support is using order data? | `test_support_and_admin` checks the no-rider reason against the operations count |
 
