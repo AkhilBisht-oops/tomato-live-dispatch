@@ -13,6 +13,7 @@ from starlette.exceptions import HTTPException
 
 from . import auth, dispatch, operations, orders, payments, riders, support, tracking
 from .db import enabled, initialize, make_pool
+from .evaluation import cancel_interrupted_benchmark
 
 
 @asynccontextmanager
@@ -25,6 +26,10 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("RADIUS_METERS must be positive")
     async with make_pool() as pool:
         await initialize(pool)
+        recovery = os.getenv("EVAL_CANCEL_BENCHMARK_AT")
+        if recovery and enabled("ENABLE_EVAL"):
+            async with pool.connection() as conn:
+                await cancel_interrupted_benchmark(conn, recovery)
         app.state.pool = pool
         app.state.verified_tokens = OrderedDict()
         app.state.updates = tracking.Updates()

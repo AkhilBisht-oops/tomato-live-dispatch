@@ -49,7 +49,9 @@ The test schedules three orders per second from second 3 through second 102.67, 
 * The client measures time from starting the READY request through receiving the successful acceptance, including network and polling.
 * PostgreSQL records `ready_at` and `assigned_at` on the two state changes. The readback verifies those times and the assigned rider.
 
-The benchmark exits unsuccessfully if any assignment exceeds five seconds by either measure. It uses one pending inbox request per available rider with `wait_seconds=8` and a separate limit of 48 concurrent requests for other traffic. Run `python -m scripts.benchmark --poll` to compare the original 2.5-second polling schedule with 48 shared connections. Rider response time, connectivity and free capacity all affect the result.
+The benchmark fails if any assignment exceeds five seconds by either measure. The default mode (`--poll`) uses the original 2.5-second polling interval and 48 shared connections. Rider clients start polling between seconds 4 and 6.5. Use `--long-poll` to compare an eight-second wait per rider with separate inbox connections. A single load generator opening 100 concurrent waiting connections can experience substantial startup delays. Rider response time, network conditions and free capacity affect the result.
+
+The benchmark attempts restaurant cancellation of its own unfinished orders on interruption. If it lost its credentials, an operator can set `EVAL_CANCEL_BENCHMARK_AT` to the UTC start time printed by the benchmark and restart once. This evaluation-only recovery matches one incomplete benchmark with 100–299 synthetic orders, at least three minutes old, before any pickup. It checks the restaurant, route, amount and idempotency keys. It cancels the matched orders, keeps the history and removes their jobs. Clear the setting after use.
 
 ### Python development and tests
 
@@ -131,7 +133,7 @@ An example error is `{"error":{"code":409,"message":"Payment required before acc
 
 ### Dispatch, batching and rate limits
 
-For low latency, call `GET /api/riders/{id}/offers?wait_seconds=8` while the rider has space. Existing offers return immediately. An empty inbox waits for a committed offer or returns an empty list on timeout. Reissue the request after handling the response and keep sending GPS in parallel. Requests without the parameter still return immediately. Each rider must explicitly accept the offer.
+To wait for an offer, call `GET /api/riders/{id}/offers?wait_seconds=8` while the rider has space. Existing offers return immediately. An empty inbox waits for a committed offer or returns an empty list on timeout. Reissue the request after handling the response and keep sending GPS in parallel. Requests without the parameter still return immediately. Each rider must explicitly accept the offer.
 
 The API registers a rider-specific event before reading the inbox. It releases the database connection during the wait. One shared listener receives PostgreSQL notifications and wakes that rider. The API verifies open offers against the database again before responding. A delivery or cancellation that frees a slot brings forward one waiting job for the same restaurant. Only the worker chooses a rider.
 

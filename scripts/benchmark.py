@@ -215,22 +215,44 @@ async def benchmark(api, inbox, poll):
         shop = group["restaurants"][0]
         assert len(riders) == len({r["id"] for r in riders}) == RIDERS
         assert all(r["capacity"] == 2 for r in riders) and len(group["customers"]) == ORDERS
-        async with asyncio.TaskGroup() as tasks:
-            background = [tasks.create_task(progress())]
-            for i, rider in enumerate(riders):
-                background.append(tasks.create_task(move(i, rider)))
-                tasks.create_task(accept_offers(i, rider))
-            for i, buyer in enumerate(group["customers"]):
-                tasks.create_task(create(i, buyer))
-            await full.wait()
-            assert len(loads) == RIDERS and all(n == 2 for n in loads.values())
-            print(f"{elapsed():.2f}s all 200 slots occupied", flush=True)
-            await asyncio.gather(*(release(i, r) for i, r in enumerate(riders)))
-            await all_assigned.wait()
-            print(f"{elapsed():.2f}s all assigned", stats(latencies.values()), flush=True)
-            await asyncio.gather(*(finish(i, r) for i, r in enumerate(riders)))
-            for task in background:
-                task.cancel()
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                background = [tasks.create_task(progress())]
+                for i, rider in enumerate(riders):
+                    background.append(tasks.create_task(move(i, rider)))
+                    tasks.create_task(accept_offers(i, rider))
+                for i, buyer in enumerate(group["customers"]):
+                    tasks.create_task(create(i, buyer))
+                await full.wait()
+                assert len(loads) == RIDERS and all(n == 2 for n in loads.values())
+                print(f"{elapsed():.2f}s all 200 slots occupied", flush=True)
+                await asyncio.gather(*(release(i, r) for i, r in enumerate(riders)))
+                await all_assigned.wait()
+                print(f"{elapsed():.2f}s all assigned", stats(latencies.values()), flush=True)
+                await asyncio.gather(*(finish(i, r) for i, r in enumerate(riders)))
+                for task in background:
+                    task.cancel()
+        except BaseException:
+            # Leave no retrying jobs from an interrupted run. The API refuses
+            # restaurant cancellation after pickup or delivery.
+            async def cancel(oid):
+                async with limit:
+                    response = await api.post(
+                        f"/api/orders/{oid}/status",
+                        headers=auth(shop),
+                        json={"status": "CANCELLED"},
+                        timeout=5,
+                    )
+                    return response.status_code
+
+            pending = set(owners) - delivered
+            results = await asyncio.gather(
+                *(cancel(oid) for oid in pending), return_exceptions=True
+            )
+            print(
+                f"Cancelled {results.count(200)} of {len(pending)} unfinished orders.", flush=True
+            )
+            raise
     duration = elapsed()
     end = datetime.now(UTC).isoformat()
     assert delivered == set(assigned) == set(owners) and len(delivered) == ORDERS
@@ -273,9 +295,9 @@ async def main():
     if not __debug__:
         raise SystemExit("Run without Python optimization so the consistency checks are enabled.")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--poll", action="store_true", help="Use the original 2.5 s polling interval"
-    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--poll", action="store_true", help="Poll every 2.5 seconds (default)")
+    mode.add_argument("--long-poll", action="store_true", help="Compare waiting inbox requests")
     args = parser.parse_args()
     base = os.getenv("BASE_URL", "http://127.0.0.1:8000")
     async with (
@@ -296,7 +318,7 @@ async def main():
             ),
         ) as inbox,
     ):
-        result = await benchmark(api, inbox, args.poll)
+        result = await benchmark(api, inbox, not args.long_poll)
     print(json.dumps(result))
     if result["client_within_5s"] != ORDERS or result["database_within_5s"] != ORDERS:
         raise SystemExit("The five-second target was missed. See the measurements above.")
