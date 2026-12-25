@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import time
 from collections import defaultdict
 from uuid import UUID
 
@@ -49,23 +50,31 @@ class Updates:
 
 async def snapshot(pool, oid, user):
     async with pool.connection() as conn:
-        row = await one(
-            conn,
-            """
+        return await read_tracking(conn, oid, user)
+
+
+async def read_tracking(conn, oid, user):
+    row = await one(
+        conn,
+        """
             SELECT o.id AS order_id,o.status,o.customer_id,o.rider_id,p.seen_at,
                    ST_Y(r.home::geometry) AS shop_lat, ST_X(r.home::geometry) AS shop_lng,
                    ST_Y(o.destination::geometry) AS dest_lat, ST_X(o.destination::geometry) AS dest_lng,
                    p.seen_at > statement_timestamp()-interval '60 seconds' AS online,
                    ST_Y(p.point::geometry) AS lat, ST_X(p.point::geometry) AS lng,
-                   CASE WHEN o.status='PICKED_UP' THEN ST_Distance(p.point,o.destination)
+                   prior.id IS NOT NULL AS another_stop,
+                   CASE WHEN prior.id IS NOT NULL THEN ST_Distance(p.point,prior.destination)
+                            +ST_Distance(prior.destination,o.destination)
+                        WHEN o.status='PICKED_UP' THEN ST_Distance(p.point,o.destination)
                         ELSE ST_Distance(p.point,r.home)+ST_Distance(r.home,o.destination)
                    END AS meters
             FROM orders o JOIN actors r ON r.id=o.restaurant_id
+            LEFT JOIN orders prior ON prior.id=o.prior_stop_id AND prior.status='PICKED_UP'
             LEFT JOIN positions p ON p.rider_id=o.rider_id
             WHERE o.id=%s
             """,
-            (oid,),
-        )
+        (oid,),
+    )
     if not row:
         raise HTTPException(404, "Order not found")
     if user.role != "admin":
@@ -84,6 +93,7 @@ async def snapshot(pool, oid, user):
         # Estimate using 20 km/h, plus two minutes to collect food when still READY.
         "eta_minutes": max(1, math.ceil(row["meters"] * 60 / 20000))
         + (2 if row["status"] == "READY" else 0)
+        + (1 if row["another_stop"] else 0)
         if active
         else None,
     }
@@ -97,13 +107,17 @@ async def stream(request, oid, user, first):
     current = first
     try:
         while True:
+            remaining = user.expires_at - time.time() if user.expires_at is not None else 5
+            if remaining <= 0:
+                break
             # After reassignment only the new rider's pings should wake this stream.
             wanted = {str(oid)}
             if current["rider_id"]:
                 wanted.add(str(current["rider_id"]))
             for key in keys - wanted:
                 state.updates.unsubscribe(key, flag)
-            for key in wanted - keys:
+            added = wanted - keys
+            for key in added:
                 state.updates.waiters[key].add(flag)
             keys = wanted
             if current != previous:
@@ -113,9 +127,9 @@ async def stream(request, oid, user, first):
             if current["status"] in TERMINAL:
                 break
             # Re-read immediately after registration to close the snapshot/subscribe gap.
-            if previous is not None:
+            if not added:
                 try:
-                    await asyncio.wait_for(flag.wait(), timeout=5)
+                    await asyncio.wait_for(flag.wait(), timeout=min(remaining, 5))
                 except TimeoutError:
                     pass  # Reconcile stale pings and recover if a notification was lost.
             previous = current

@@ -27,6 +27,13 @@ CREATE TABLE IF NOT EXISTS positions (
 );
 CREATE INDEX IF NOT EXISTS positions_geo ON positions USING gist(point);
 
+-- One window per support caller, shared by every API process.
+CREATE TABLE IF NOT EXISTS support_usage (
+    actor_id uuid PRIMARY KEY,
+    reset_at timestamptz NOT NULL,
+    requests integer NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS orders (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     customer_id uuid NOT NULL REFERENCES actors,
@@ -51,8 +58,11 @@ CREATE TABLE IF NOT EXISTS orders (
     CHECK(status NOT IN ('PICKED_UP','DELIVERED') OR rider_id IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS customer_orders ON orders(customer_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS active_orders ON orders(status, rider_id)
+    WHERE status IN ('ACCEPTED','READY','PICKED_UP');
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS refunded_at timestamptz;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS refund_reference text;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS prior_stop_id uuid REFERENCES orders;
 CREATE UNIQUE INDEX IF NOT EXISTS one_refund_reference ON orders(refund_reference)
     WHERE refund_reference IS NOT NULL;
 CREATE INDEX IF NOT EXISTS pending_refunds ON orders(finished_at)
@@ -86,6 +96,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_live_offer ON offers(order_id)
 CREATE UNIQUE INDEX IF NOT EXISTS one_load_per_slot ON offers(rider_id,slot)
     WHERE state IN ('OPEN','ASSIGNED');
 CREATE INDEX IF NOT EXISTS offer_history ON offers(order_id, rider_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS rider_inbox ON offers(rider_id,created_at) WHERE state='OPEN';
 ALTER TABLE offers ADD COLUMN IF NOT EXISTS abandoned_at timestamptz;
 
 -- Older versions deleted the job on acceptance. Resume monitoring those riders too.
@@ -100,6 +111,10 @@ BEGIN
         PERFORM pg_notify('tomato_changes', NEW.rider_id::text);
     ELSE
         PERFORM pg_notify('tomato_changes', NEW.id::text);
+        IF NEW.status='DELIVERED' THEN
+            -- Other active stops on this rider's route need a new ETA.
+            PERFORM pg_notify('tomato_changes', NEW.rider_id::text);
+        END IF;
     END IF;
     RETURN NEW;
 END;

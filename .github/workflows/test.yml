@@ -39,5 +39,6 @@ jobs:
       - run: python -m scripts.smoke
       - run: python -m scripts.demo
       - run: python -m scripts.simulate
+      - run: python -m scripts.simulate --orders 300
       - if: always()
         run: docker compose down -v

@@ -1,5 +1,6 @@
-"""Exercise the public API with 200 paid orders and 100 moving riders."""
+"""Exercise the public API with 200 or 300 paid orders and 100 moving riders."""
 
+import argparse
 import asyncio
 import math
 import os
@@ -15,19 +16,21 @@ from .client import auth, payment
 
 N = 100
 ORIGIN = {"lat": 18.5204, "lng": 73.8567}
-DROP = {"lat": 18.5384, "lng": 73.8667}
 
 
-async def simulate(c):
+async def simulate(c, order_count=200):
     # Use a separate location on every run to avoid previously active synthetic riders.
     origin = ORIGIN | {"lat": ORIGIN["lat"] + random.uniform(-0.4, 0.4)}
-    drop = DROP | {"lat": origin["lat"] + 0.018}
+    if order_count == 300:
+        # Keep the two CI scenarios outside each other's dispatch radius.
+        origin["lng"] += 1
+    drop = {"lat": origin["lat"] + 0.018, "lng": origin["lng"] + 0.010}
     group = (
         (
             await c.post(
                 "/api/eval/actors",
                 json={
-                    "customers": 2 * N,
+                    "customers": order_count,
                     "restaurants": 1,
                     "riders": N,
                     "rider_capacity": 2,
@@ -42,6 +45,7 @@ async def simulate(c):
     riders = group["riders"]
     buyers = group["customers"]
     ready_at, assigned = {}, {}
+    delivered = set()
     latencies = []
     loads = Counter()
     limiter = asyncio.Semaphore(16)
@@ -90,6 +94,13 @@ async def simulate(c):
         ready_at[oid] = time.monotonic()
         await status(oid, shop, "READY")
 
+    async def deliver(oid, rider):
+        result = await status(oid, rider, "DELIVERED")
+        assert result["status"] == "DELIVERED" and result["rider_id"] == rider["id"]
+        assert oid not in delivered
+        delivered.add(oid)
+        loads[rider["id"]] -= 1
+
     async def poll(rider):
         prefix = f"/api/riders/{rider['id']}/offers"
         while loads[rider["id"]] < 2:
@@ -112,33 +123,63 @@ async def simulate(c):
     started = time.monotonic()
     moving = asyncio.create_task(move())
     try:
-        async with asyncio.timeout(180):
-            while not ticks:
-                if moving.done():
-                    moving.result()
-                await asyncio.sleep(0.1)
-            polling = [asyncio.create_task(poll(rider)) for rider in riders]
-            try:
-                # A burst in groups keeps the client queue from starving pings and accepts.
-                for offset in range(0, len(buyers), 10):
-                    await asyncio.gather(*(create(b) for b in buyers[offset : offset + 10]))
-                await asyncio.gather(*polling)
-            finally:
-                for task in polling:
-                    task.cancel()
-                await asyncio.gather(*polling, return_exceptions=True)
-            assert len(assigned) == len(ready_at) == 2 * N and len(loads) == N
-            print(
-                f"{len(assigned)} unique assignments, max load {max(loads.values())}, "
-                f"READY request to acceptance p50 {statistics.median(latencies):.2f}s, "
-                f"p95 {sorted(latencies)[math.ceil(len(latencies) * 0.95) - 1]:.2f}s",
-                flush=True,
-            )
-            await asyncio.gather(*(status(o, r, "PICKED_UP") for o, r in assigned.items()))
-            while ticks < 2:
-                if moving.done():
-                    moving.result()
-                await asyncio.sleep(0.1)
+        while not ticks:
+            if moving.done():
+                moving.result()
+            await asyncio.sleep(0.1)
+        polling = [asyncio.create_task(poll(rider)) for rider in riders]
+        try:
+            # A burst in groups keeps the client queue from starving pings and accepts.
+            for offset in range(0, len(buyers), 10):
+                await asyncio.gather(*(create(b) for b in buyers[offset : offset + 10]))
+            await asyncio.gather(*polling)
+        finally:
+            for task in polling:
+                task.cancel()
+            await asyncio.gather(*polling, return_exceptions=True)
+        assert len(assigned) == 2 * N and len(loads) == N
+        assert len(ready_at) == order_count
+        # All 200 slots must be filled before a single delivery frees capacity.
+        if order_count == 300:
+            first = {}
+            for oid, rider in assigned.items():
+                first.setdefault(rider["id"], (oid, rider))
+            await asyncio.gather(*(status(o, r, "PICKED_UP") for o, r in first.values()))
+            await asyncio.gather(*(deliver(o, r) for o, r in first.values()))
+            assert all(load == 1 for load in loads.values())
+            await asyncio.gather(*(poll(rider) for rider in riders))
+        assert set(assigned) == set(ready_at) and all(load == 2 for load in loads.values())
+        print(
+            f"{len(assigned)} unique assignments, max load {max(loads.values())}, "
+            f"READY request to acceptance p50 {statistics.median(latencies):.2f}s, "
+            f"p95 {sorted(latencies)[math.ceil(len(latencies) * 0.95) - 1]:.2f}s",
+            flush=True,
+        )
+        remaining = [(o, r) for o, r in assigned.items() if o not in delivered]
+        if order_count == 300:
+            pairs = {r["id"]: [] for r in riders}
+            for oid, rider in remaining:
+                pairs[rider["id"]].append(oid)
+
+            async def collect_pair(rider):
+                ids = pairs[rider["id"]]
+                route = await request(
+                    "POST",
+                    f"/api/riders/{rider['id']}/batch-pickup",
+                    headers=auth(rider),
+                    json={"order_ids": ids},
+                )
+                assert len(ids) == 2 and {s["order_id"] for s in route["stops"]} == set(ids)
+                return route["stops"]
+
+            routes = await asyncio.gather(*(collect_pair(r) for r in riders))
+            print(f"{len(routes)} verified two-order pickups", flush=True)
+        else:
+            await asyncio.gather(*(status(o, r, "PICKED_UP") for o, r in remaining))
+        while ticks < 2:
+            if moving.done():
+                moving.result()
+            await asyncio.sleep(0.1)
     finally:
         moving.cancel()
         try:
@@ -146,19 +187,23 @@ async def simulate(c):
         except asyncio.CancelledError:
             pass
     await asyncio.gather(*(ping(i, r, 1) for i, r in enumerate(riders)))
-    done = await asyncio.gather(*(status(o, r, "DELIVERED") for o, r in assigned.items()))
-    assert all(o["status"] == "DELIVERED" for o in done)
+    await asyncio.gather(*(deliver(o, r) for o, r in remaining))
+    assert delivered == set(ready_at) and not any(loads.values())
     print(
-        f"{len(done)} delivered, {ticks + 1} location rounds for each of {N} riders, "
+        f"{len(delivered)} delivered, {ticks + 1} location rounds for each of {N} riders, "
         f"{time.monotonic() - started:.1f}s elapsed"
     )
 
 
 async def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--orders", type=int, choices=[200, 300], default=200)
+    args = parser.parse_args()
     async with httpx.AsyncClient(
         base_url=os.getenv("BASE_URL", "http://127.0.0.1:8000"), timeout=60, trust_env=False
     ) as client:
-        await simulate(client)
+        async with asyncio.timeout(120):
+            await simulate(client, args.orders)
 
 
 if __name__ == "__main__":

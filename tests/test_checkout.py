@@ -82,7 +82,7 @@ async def test_refund_queue_confirmation_replay_and_permissions(client):
     (await c.post(HOOK, **event)).raise_for_status()
     assert (await confirm(order)).status_code == 409
     assert (await step(c, order, buyer, "CANCELLED")).json()["refund_status"] == "PENDING"
-    assert (await c.post(HOOK, **event)).json()["duplicate"]
+    assert (await c.post(HOOK, **event)).status_code == 409
     pending = (await c.get(queue, headers=auth(admin))).json()
     assert len(pending) == 1 and pending[0]["order_id"] == order["id"]
     assert (await confirm(order, actor=buyer)).status_code == 403

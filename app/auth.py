@@ -21,6 +21,7 @@ bearer = HTTPBearer(auto_error=False)
 class Principal:
     id: UUID
     role: str
+    expires_at: int | None = None
 
     def require(self, role, owner=None):
         if self.role != role or (owner is not None and self.id != owner):
@@ -48,7 +49,8 @@ async def authenticate(
                 issuer="tomato",
                 options={"require": ["sub", "role", "iat", "exp"]},
             )
-            return Principal(UUID(data["sub"]), data["role"])
+            if data["role"] in ("customer", "restaurant", "rider", "admin"):
+                return Principal(UUID(data["sub"]), data["role"], int(data["exp"]))
         except (jwt.InvalidTokenError, ValueError, TypeError):
             pass
     raise HTTPException(

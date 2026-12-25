@@ -11,7 +11,7 @@ from .auth import User
 from .db import many, one
 from .models import Question
 from .orders import display, get_row
-from .tracking import snapshot
+from .tracking import read_tracking
 
 router = APIRouter(tags=["Support"])
 
@@ -135,9 +135,8 @@ def classify(row):
     return "UNKNOWN", "There is no confirmed reason for a delay in the order records."
 
 
-async def delay_tool(pool, order_id, user):
-    async with pool.connection() as conn:
-        row = await one(conn, EVIDENCE + " WHERE o.id=%s", (order_id,))
+async def delay_tool(conn, order_id, user):
+    row = await one(conn, EVIDENCE + " WHERE o.id=%s", (order_id,))
     if not row:
         raise HTTPException(404, "Order not found")
     if user.role != "admin":
@@ -145,12 +144,53 @@ async def delay_tool(pool, order_id, user):
     return classify(row)
 
 
-@router.post("/api/support/ask")
+SUPPORT_LIMIT = 30
+
+
+async def check_limit(conn, actor_id):
+    # Row-level conflict handling makes the limit atomic across API replicas.
+    result = await one(
+        conn,
+        """
+        INSERT INTO support_usage AS u(actor_id,reset_at,requests)
+        VALUES (%s,clock_timestamp()+interval '60 seconds',1)
+        ON CONFLICT (actor_id) DO UPDATE SET
+          requests=CASE WHEN u.reset_at<=statement_timestamp() THEN 1 ELSE u.requests+1 END,
+          reset_at=CASE WHEN u.reset_at<=statement_timestamp() THEN excluded.reset_at ELSE u.reset_at END
+        WHERE u.requests<%s OR u.reset_at<=statement_timestamp()
+        RETURNING requests
+    """,
+        (actor_id, SUPPORT_LIMIT),
+    )
+    if not result:
+        row = await one(
+            conn,
+            """SELECT greatest(1,ceil(extract(epoch FROM reset_at-now()))) AS seconds
+                                FROM support_usage WHERE actor_id=%s""",
+            (actor_id,),
+        )
+        raise HTTPException(
+            429, "Support request limit reached", headers={"Retry-After": str(int(row["seconds"]))}
+        )
+
+
+@router.post(
+    "/api/support/ask", responses={429: {"description": "30 requests per actor per minute"}}
+)
 async def ask(body: Question, request: Request, user: User):
     """Use the order owner's JWT. Tool outputs provide every factual claim."""
     route = intent(body.question)
     pool = request.app.state.pool
-    info = await snapshot(pool, body.order_id, user)
+    async with pool.connection() as conn:
+        await check_limit(conn, user.id)
+        await conn.commit()
+        # Tracking and the requested evidence must describe the same moment.
+        await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        info = await read_tracking(conn, body.order_id, user)
+        if route == "delay":
+            delay = await delay_tool(conn, body.order_id, user)
+        elif route == "payment":
+            order = display(await get_row(conn, body.order_id))
     calls = ["get_order_tracking"]
     reason = None
     answer = f"Order status is {info['status']}."
@@ -159,15 +199,10 @@ async def ask(body: Question, request: Request, user: User):
             f" Estimated arrival in {info['eta_minutes']} min ({info['distance_m']} m remaining)."
         )
     if route == "delay":
-        reason, detail = await delay_tool(pool, body.order_id, user)
+        reason, detail = delay
         answer += " " + detail
         calls.append("classify_delay")
     elif route == "payment":
-        async with pool.connection() as conn:
-            order = display(await get_row(conn, body.order_id))
-        if user.role != "admin":
-            user.require("customer", order["customer_id"])
-        answer = f"Order status is {order['status']}."
         if not order["paid"]:
             answer += " No successful payment has been recorded."
         elif order["refund_status"] == "PENDING":

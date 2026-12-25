@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Request
 from .auth import User
 from .db import many, one
 from .dispatch import PICKUP_GRACE
-from .models import Inbox, OrderView, Point
+from .models import BatchPickup, Inbox, OrderView, Point
 from .orders import display, get_row
 
 router = APIRouter(prefix="/api/riders", tags=["Riders"])
@@ -94,3 +94,58 @@ async def accept(id: UUID, offerId: UUID, request: Request, user: User):
             (row["assigned_at"] + PICKUP_GRACE, oid),
         )
     return display(row)
+
+
+@router.post("/{id}/batch-pickup")
+async def batch_pickup(id: UUID, body: BatchPickup, user: User, request: Request):
+    """Pick up two accepted orders together and return the suggested drop-off sequence."""
+    user.require("rider", id)
+    ids = list(body.order_ids)
+    if ids[0] == ids[1]:
+        raise HTTPException(422, "Two different orders are required")
+    async with request.app.state.pool.connection() as conn:
+        # Stable lock order even if two requests list the pair in opposite orders.
+        rows = await many(
+            conn,
+            """
+            SELECT id,status,rider_id FROM orders
+            WHERE id=ANY(%s) ORDER BY id FOR UPDATE
+        """,
+            (ids,),
+        )
+        if len(rows) != 2 or any(r["rider_id"] != id for r in rows):
+            raise HTTPException(403, "Both orders must be assigned to this rider")
+        if any(r["status"] != "READY" for r in rows):
+            raise HTTPException(409, "Both orders must be ready for pickup")
+        route = await one(
+            conn,
+            """
+            SELECT a.id AS first_id,b.id AS second_id,
+                   ST_Y(a.destination::geometry) AS lat1,ST_X(a.destination::geometry) AS lng1,
+                   ST_Y(b.destination::geometry) AS lat2,ST_X(b.destination::geometry) AS lng2,
+                   ST_Distance(s.home,a.destination)+ST_Distance(a.destination,b.destination) AS meters
+            FROM orders a JOIN orders b ON a.restaurant_id=b.restaurant_id AND a.id<>b.id
+            JOIN actors s ON s.id=a.restaurant_id
+            WHERE a.id=ANY(%s) AND b.id=ANY(%s) AND ST_DWithin(a.destination,b.destination,1000)
+            ORDER BY meters,a.id LIMIT 1
+        """,
+            (ids, ids),
+        )
+        if not route:
+            raise HTTPException(409, "Use one restaurant and destinations within 1 km")
+        await conn.execute(
+            """
+            UPDATE orders SET status='PICKED_UP',picked_at=statement_timestamp(),
+               prior_stop_id=CASE WHEN id=%s THEN %s::uuid END
+            WHERE id=ANY(%s)
+        """,
+            (route["second_id"], route["first_id"], ids),
+        )
+        await conn.execute("DELETE FROM jobs WHERE order_id=ANY(%s)", (ids,))
+    return {
+        "distance_m": round(route["meters"]),
+        "stops": [
+            {"order_id": route["first_id"], "lat": route["lat1"], "lng": route["lng1"]},
+            {"order_id": route["second_id"], "lat": route["lat2"], "lng": route["lng2"]},
+        ],
+    }

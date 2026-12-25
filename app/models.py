@@ -62,6 +62,10 @@ class Transition(BaseModel):
     status: Literal["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"]
 
 
+class BatchPickup(BaseModel):
+    order_ids: tuple[UUID, UUID]
+
+
 class RefundConfirmation(BaseModel):
     reference: str = Field(min_length=1, max_length=200, pattern=r"^\S+$")
 
@@ -72,7 +76,7 @@ class PaymentData(BaseModel):
 
 
 class Payment(BaseModel):
-    id: str = Field(min_length=1, max_length=200)
+    id: str = Field(min_length=1, max_length=200, pattern=r"^[^\s\x00]+$")
     type: Literal["payment.succeeded"]
     data: PaymentData
 

@@ -1,12 +1,12 @@
-"""Verify exactly the bytes that the provider signed."""
+"""Verify exactly the bytes that the mock provider signed."""
 
 import hmac
 import os
+import re
 import time
 from typing import Annotated
 
-from fastapi import APIRouter, Header, HTTPException, Request
-from pydantic import ValidationError
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from .db import one
 from .models import Payment
@@ -15,51 +15,42 @@ from .orders import get_row
 router = APIRouter()
 
 
-def verify(raw: bytes, signature: str):
-    try:
-        fields = dict(chunk.strip().split("=", 1) for chunk in signature.split(","))
-        t = fields["t"]
-        if not t.isascii() or not t.isdecimal() or abs(int(time.time()) - int(t)) > 300:
-            raise ValueError
-        expected = hmac.digest(
-            os.environ["WEBHOOK_SECRET"].encode(), t.encode() + b"." + raw, "sha256"
-        ).hex()
-        if not hmac.compare_digest(expected, fields["v1"]):
-            raise ValueError
-    except (KeyError, ValueError, TypeError):
-        raise HTTPException(401, "Invalid or expired signature") from None
+async def verify(request: Request, x_signature: Annotated[str | None, Header()] = None):
+    match = re.fullmatch(r"t=([0-9]{1,12}),\s*v1=([0-9a-f]{64})", x_signature or "")
+    if not match or len(request.headers.getlist("x-signature")) != 1:
+        raise HTTPException(401, "Missing or malformed signature")
+    timestamp, signature = match.groups()
+    if abs(int(time.time()) - int(timestamp)) > 300:
+        raise HTTPException(401, "Expired signature")
+    expected = hmac.digest(
+        os.environ["WEBHOOK_SECRET"].encode(),
+        timestamp.encode() + b"." + await request.body(),
+        "sha256",
+    ).hex()
+    if not hmac.compare_digest(expected, signature):
+        raise HTTPException(401, "Invalid signature")
 
 
 @router.post(
     "/api/payments/webhook",
     tags=["Payments"],
-    openapi_extra={
-        "requestBody": {
-            "required": True,
-            "content": {
-                "application/json": {
-                    "example": {
-                        "id": "evt-1",
-                        "type": "payment.succeeded",
-                        "data": {"order_id": "c11e52f2-0747-4c53-8b24-34d4c81777c7", "amount": 250},
-                    }
-                }
-            },
-        }
+    dependencies=[Depends(verify)],
+    responses={
+        401: {"description": "Signature rejected"},
+        409: {"description": "Duplicate, cancelled order or incorrect amount"},
     },
 )
-async def webhook(request: Request, x_signature: Annotated[str, Header()]):
-    raw = await request.body()
-    verify(raw, x_signature)
-    try:
-        event = Payment.model_validate_json(raw)
-    except ValidationError:
-        raise HTTPException(422, "Invalid payment event") from None
+async def webhook(event: Payment, request: Request):
+    """Apply one payment per order. Replays return 409 with no further side effects."""
     data = event.data
     async with request.app.state.pool.connection() as conn:
         order = await get_row(conn, data.order_id, lock=True)
         if order["total"] != data.amount:
             raise HTTPException(409, "Payment amount differs from order total")
+        if order["status"] == "CANCELLED":
+            raise HTTPException(409, "Order cancelled")
+        if order["paid_at"]:
+            raise HTTPException(409, "Payment already recorded")
         added = await one(
             conn,
             """
@@ -69,13 +60,8 @@ async def webhook(request: Request, x_signature: Annotated[str, Header()]):
             (event.id, data.order_id, data.amount),
         )
         if not added:
-            old = await one(conn, "SELECT order_id FROM payments WHERE event_id=%s", (event.id,))
-            if old["order_id"] != data.order_id:
-                raise HTTPException(409, "Event ID already used for another order")
-        elif order["status"] == "CANCELLED":
-            raise HTTPException(409, "Order cancelled")
-        elif not order["paid_at"]:
-            await conn.execute(
-                "UPDATE orders SET paid_at=clock_timestamp() WHERE id=%s", (data.order_id,)
-            )
-    return {"received": True, "duplicate": not bool(added)}
+            raise HTTPException(409, "Event ID already used")
+        await conn.execute(
+            "UPDATE orders SET paid_at=clock_timestamp() WHERE id=%s", (data.order_id,)
+        )
+    return {"received": True, "duplicate": False}

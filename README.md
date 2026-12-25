@@ -6,6 +6,8 @@ A FastAPI service for paid orders, nearby rider offers, live delivery tracking a
 
 [![Dispatch checks](https://github.com/AkhilBisht-oops/tomato-live-dispatch/actions/workflows/test.yml/badge.svg)](https://github.com/AkhilBisht-oops/tomato-live-dispatch/actions/workflows/test.yml)
 
+[Deploy the evaluation stack to Render](https://render.com/deploy?repo=https://github.com/AkhilBisht-oops/tomato-live-dispatch) · [Required endpoints](#api-contract) · [Deployment checks](#runtime-and-deployment-checks)
+
 ## Run locally
 
 Use Python 3.13 and Docker Desktop with Linux containers. Run these commands in this folder. Setup creates a local `.env` only if one does not exist.
@@ -24,12 +26,15 @@ Open the [delivery tracker](http://127.0.0.1:8000/track/) to preview the route d
 
 ```powershell
 docker compose exec api python -m scripts.simulate
+docker compose exec api python -m scripts.simulate --orders 300
 docker compose logs --tail 40 api
 docker compose stop
 docker compose start
 ```
 
 The simulator creates 100 riders with two slots each and 200 paid orders. It sends positions on a five-second schedule, polls for offers and holds all 200 assignments simultaneously before pickup. The final movement and completion are accelerated. Run it on an isolated local stack. Each run leaves the synthetic order history in the database.
+
+The 300-order check uses the same 100 moving riders and a 120-second wall-clock limit. It creates the entire backlog before completing any deliveries. With all 200 slots occupied, one order per rider completes, allowing 100 more assignments. The final 200 orders are collected as 100 two-stop routes. The client checks every accepted order ID, each rider's concurrent load, both stops and all final statuses. These are accelerated synthetic deliveries.
 
 ### Python development and tests
 
@@ -66,6 +71,7 @@ Each actor has `id` and `token`, and riders have `capacity`. In Swagger, click *
 | POST `/api/riders/{id}/location` | That rider | `{"lat":17.386,"lng":78.4867}` every 5 seconds |
 | GET `/api/riders/{id}/offers` | That rider | `{"offers":[{"offer_id":"…","order_id":"…"}]}` |
 | POST `/api/riders/{id}/offers/{offerId}/accept` | That rider | No body. Assigned order stays READY until pickup. |
+| POST `/api/riders/{id}/batch-pickup` | Assigned rider | `{"order_ids":["<uuid>","<uuid>"]}` returns two ordered stops and `distance_m` |
 | GET `/api/orders/{id}/track` | Customer who owns the order or admin | SSE stream |
 | POST `/api/support/ask` | Owner or admin | `{"order_id":"…","question":"Why is it late?"}` |
 | GET `/api/admin/delays` | Admin | Counts by reason across active orders |
@@ -89,7 +95,7 @@ With `ENABLE_EVAL=true`, a total alone is also accepted. With evaluation disable
 
 ### Payment and state
 
-The body is `{"id":"evt-1","type":"payment.succeeded","data":{"order_id":"…","amount":180}}`. Compute the lowercase hex HMAC-SHA256 over the ASCII Unix timestamp, a literal dot and the unchanged request bytes. Send `X-Signature: t=<seconds>,v1=<hex>`. The allowed clock difference is 300 seconds. See [the signing example](scripts/client.py). Duplicate event IDs for the same order return success without applying a second payment. The restaurant must still accept the order.
+The body is `{"id":"evt-1","type":"payment.succeeded","data":{"order_id":"…","amount":180}}`. Compute the lowercase hex HMAC-SHA256 over the ASCII Unix timestamp, a literal dot and the unchanged request bytes. Send `X-Signature: t=<seconds>,v1=<hex>`. The allowed clock difference is 300 seconds. See [the signing example](scripts/client.py). A valid new event returns 200. Invalid or stale signatures return 401. An event replay, reused event ID, second payment for a paid order, cancelled order or amount mismatch returns 409. Concurrent copies produce exactly one payment record. The restaurant must still accept the order.
 
 | From | To | Who and when |
 |---|---|---|
@@ -108,17 +114,23 @@ Acceptance checks the latest GPS ping against both the 60-second freshness limit
 
 An example error is `{"error":{"code":409,"message":"Payment required before acceptance"}}`. Authentication failures use 401, permission failures 403, missing resources 404, state or key conflicts 409, and invalid inputs 422.
 
+### Dispatch, batching and rate limits
+
+* Dispatch runs outside the request. A worker reads the number of due jobs, capped at four, and processes up to that many in parallel. Each search starts with the nearest online rider with room inside the radius. An open offer reserves a slot for 30 seconds. After expiry the worker tries another rider, with a 60-second cooldown from offer creation for that order and rider.
+* A rider can use batch pickup after separately accepting two READY orders from one restaurant with destinations at most 1 km apart. The transaction locks both orders and picks both up or neither. The rider receives the shorter of the two straight-line routes. Deliver each stop via its normal status endpoint. The second customer's ETA includes travel via the first stop and one minute for handoff until that delivery completes. Customer streams omit other customers' coordinates and IDs.
+* Support accepts 30 questions per authenticated actor per 60-second window, shared across API processes. Excess requests return 429 with `Retry-After` in seconds. The support limit never blocks location pings, the evaluation hooks, or rider acceptance.
+
 ### Tracking and support
 
 ```powershell
 curl.exe -N -H "Authorization: Bearer <customer-token>" http://127.0.0.1:8000/api/orders/<order-id>/track
 ```
 
-Each SSE `data:` line is JSON with `order_id`, `status`, `rider_id`, `restaurant_location`, `delivery_location`, `rider_location`, `distance_m` and `eta_minutes`. The first event is a snapshot. After assignment, committed pings and status changes wake listeners. Five-second keepalives also reconcile missed notifications. Reconnect to obtain current state. Intermediate updates may coalesce. Use streaming fetch for browser clients that need Authorization headers.
+Each SSE `data:` line is JSON with `order_id`, `status`, `rider_id`, `restaurant_location`, `delivery_location`, `rider_location`, `distance_m` and `eta_minutes`. The first event is a snapshot. After assignment, committed pings and status changes wake listeners. Five-second keepalives also reconcile missed notifications. A stream closes when its JWT expires. Reconnect with a fresh token to obtain current state. Intermediate updates may coalesce. Use streaming fetch for browser clients that need Authorization headers.
 
 ETA is a straight-line estimate at 20 km/h. Before pickup it includes the trip to the restaurant and two minutes for collection. A missing or stale position yields a null ETA. The terminal event closes the stream and hides location. No traffic or road-routing claims are made.
 
-Support uses a small local multinomial Naive Bayes classifier trained on examples in [support.py](app/support.py). The intent selects tracking or tracking plus delay analysis. The response is assembled from authenticated tool results. The model does not generate order facts. Delay categories are `RESTAURANT_DELAY`, `NO_RIDER_AVAILABLE`, `OFFER_TIMEOUT`, `PICKUP_DELAY`, `DELIVERY_DELAY` and `UNKNOWN`. These are operating rules, not evidence of a particular traffic or restaurant incident.
+Support uses a small local multinomial Naive Bayes classifier trained on examples in [support.py](app/support.py). The intent selects tracking or tracking plus delay analysis. Each answer reads all its evidence from one consistent database snapshot. The response is assembled from authenticated tool results. The model does not generate order facts. Delay categories are `RESTAURANT_DELAY`, `NO_RIDER_AVAILABLE`, `OFFER_TIMEOUT`, `PICKUP_DELAY`, `DELIVERY_DELAY` and `UNKNOWN`. These are operating rules, not evidence of a particular traffic or restaurant incident.
 
 Payment and refund questions such as “Where is my refund?” use the authenticated order record. The service reports whether a payment or refund was recorded and avoids guessing bank processing times.
 
@@ -139,7 +151,9 @@ The [CI workflow](.github/workflows/test.yml) runs the database tests, Docker bu
 | `PORT`, `HOST` | Default 8000 and 127.0.0.1. The container listens on all container interfaces. |
 | `BASE_URL` | Optional simulator and demo override. Defaults to the local API. |
 
-The [Render blueprint](render.yaml) explicitly requests a **free web service and free Postgres**. A single web service runs FastAPI, a queue consumer and an SSE notification listener. It needs no paid worker or model account. The blueprint has not been deployed.
+The [Render blueprint](render.yaml) explicitly requests a **free web service and free Postgres**. A single web service runs FastAPI, a queue consumer and an SSE notification listener. It needs no paid worker or model account. Enter the exact competition signing key for `WEBHOOK_SECRET` when prompted. The blueprint sets `ENABLE_EVAL=true` and generates a separate JWT key.
+
+After deployment, set `BASE_URL` to your HTTPS service URL and supply the same `WEBHOOK_SECRET` to the demo client outside Git. Run `python -m scripts.smoke` then `python -m scripts.demo`. Expect tracking and dispatch in health, one successful signed payment, replay rejection, moving coordinates, a declining ETA and a final DELIVERED event. Share the base URL and `/docs` with judges.
 
 Keep `.env`, virtual environments and logs out of Git. To deploy this repository in Render, select **New → Blueprint**, select the repository, enter the webhook key from the competition brief for `WEBHOOK_SECRET` and confirm both plans are free before applying. If no free database is available, stop before accepting any paid resource. Verify `/health`, `/docs` and the signed demo against the deployment. A live evaluation endpoint allows anyone to mint synthetic actors, so isolate it from real data.
 

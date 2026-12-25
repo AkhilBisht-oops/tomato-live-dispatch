@@ -28,7 +28,7 @@ The useful word here is **idempotency**. Repeating the operation has the same ef
 
 ### 3. Who confirms payment?
 
-Read [payments.py](app/payments.py). The provider signs the timestamp and exact bytes it sends. The server independently computes the signature with the shared secret, checks freshness, verifies the amount and records the provider event ID. A retry cannot credit the same event twice.
+Read [payments.py](app/payments.py). The provider signs the timestamp and exact bytes it sends. The server independently computes the signature with the shared secret, checks freshness, verifies the amount and records the provider event ID. A replay returns 409. The order lock and unique event ID allow one payment even when multiple copies arrive together.
 
 A successful payment sets `paid_at`. The owning restaurant can now move PLACED to ACCEPTED. A rider accepting a delivery offer is a different operation, which happens later while the order is READY.
 
@@ -52,7 +52,7 @@ Restaurant request          Database                     Background worker
 
 A transaction is an all-or-nothing group of database changes. Saving READY and the job in one transaction means a crash cannot commit one without the other. The HTTP request finishes without waiting for a rider. A new worker can pick up an unfinished job after a restart.
 
-The async worker is a separate task in the same service to keep hosting simple. Its queue is durable. It can also run in a separate process. The worker checks for work every quarter second when idle.
+The async worker is a separate task in the same service to keep hosting simple. Its queue is durable. It can also run in a separate process. The worker checks for work every quarter second when idle. For a burst it runs up to four due jobs concurrently. This keeps room in the connection pool for location writes and offer acceptance.
 
 ### 5. How does the nearest rider win?
 
@@ -98,6 +98,12 @@ The model selects what information to request. Code assembles the answer from th
 
 This is a small English intent model with deterministic tools. It has no external model bill and limited language coverage. It does not use a hosted chat model.
 
+### 9. How do you handle the 300-order test?
+
+Run `docker compose exec api python -m scripts.simulate --orders 300`. There are 200 slots across 100 riders. The worker must keep excess READY orders queued. The simulator releases one slot per rider, accepts the next hundred and verifies 100 paired pickups. For each pair, the server selects the shorter of two drop-off sequences and factors the first stop into the second customer's ETA.
+
+For the location write path, show `positions` in [schema.sql](app/schema.sql). Each rider has one current PostGIS point. A ping updates one row, and the GiST index narrows nearby searches. Committed changes wake only subscribed streams through one LISTEN connection per process. The database pool serves short snapshot reads, so an open stream does not occupy a pooled connection.
+
 ## What the measurements establish
 
 Run `docker compose exec api python -m scripts.simulate` to reproduce the workload. The script waits until every order is assigned before starting pickups. That exercises the entire fleet's capacity at once.
@@ -117,6 +123,7 @@ The timer starts immediately before the READY request and stops when the rider c
 |---|---|
 | What if payment is replayed or the body is edited? | `test_idempotency_and_signed_webhook` in [test_api.py](tests/test_api.py) |
 | What if 24 workers race for six slots? | `test_parallel_workers_and_acceptance` in [test_api.py](tests/test_api.py) |
+| Do batching, adaptive concurrency and support limits work? | [test_brief.py](tests/test_brief.py) includes reversed simultaneous pickups, queue depth and parallel requests |
 | Does a 30-second timeout survive a worker restart? | [test_worker.py](tests/test_worker.py) uses real elapsed time |
 | What if cancellation and acceptance overlap? | [test_consistency.py](tests/test_consistency.py) checks the slot becomes available |
 | What if a rider disappears before pickup? | [test_recovery.py](tests/test_recovery.py) covers reassignment and races with pickup |

@@ -117,7 +117,10 @@ async def test_idempotency_and_signed_webhook(client):
     assert (await c.post(HOOK, **payment(o, amount=1))).status_code == 409
     event = payment(o, "fixed")
     results = await asyncio.gather(*(c.post(HOOK, **event) for _ in range(8)))
-    assert sum(not res.raise_for_status().json()["duplicate"] for res in results) == 1
+    assert Counter(res.status_code for res in results) == {200: 1, 409: 7}
+    assert (await c.post(HOOK, **payment(o, "another-event"))).status_code == 409
+    async with app.state.pool.connection() as conn:
+        assert (await one(conn, "SELECT count(*) AS n FROM payments"))["n"] == 1
     assert (await c.post(HOOK, **payment(other, "fixed"))).status_code == 409
     assert (await step(c, o, shop, "ACCEPTED")).status_code == 200
     assert (await step(c, o, buyers[0], "CANCELLED")).status_code == 409

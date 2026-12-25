@@ -47,8 +47,13 @@ async def demo(client):
     print("1. Placed once, even with a retry", order["id"], "total", order["total"])
     blocked = await client.post(path + "/status", headers=auth(shop), json={"status": "ACCEPTED"})
     assert blocked.status_code == 409
-    (await client.post("/api/payments/webhook", **payment(order))).raise_for_status()
-    print("2. Unpaid acceptance blocked. Signed payment received.")
+    signed = payment(order)
+    hook = "/api/payments/webhook"
+    edited = signed | {"content": signed["content"] + b" "}
+    assert (await client.post(hook, **edited)).status_code == 401
+    (await client.post(hook, **signed)).raise_for_status()
+    assert (await client.post(hook, **signed)).status_code == 409
+    print("2. Unpaid acceptance, edited signature payload and payment replay rejected.")
 
     async def step(actor, status):
         (
@@ -122,6 +127,11 @@ async def demo(client):
                 .raise_for_status()
                 .json()
             )
+            assert answer["tracking"]["status"] == "PICKED_UP"
+            assert answer["tracking"]["distance_m"] == moved["distance_m"]
+            assert "get_order_tracking" in answer["tool_calls"]
+            if "late" in question:
+                assert "classify_delay" in answer["tool_calls"]
             print("4.", question, answer["answer"], answer["tool_calls"])
         await step(rider, "DELIVERED")
         await asyncio.wait_for(receive("DELIVERED"), 10)

@@ -122,10 +122,35 @@ async def reserve_offer(conn, oid, restaurant_id):
             return
 
 
+async def dispatch_wave(pool):
+    """Scale assignment work with demand, reserving most pool connections for the API."""
+    async with pool.connection() as conn:
+        demand = await one(
+            conn,
+            """
+            SELECT count(*) AS due FROM (
+                SELECT 1 FROM jobs WHERE due_at<=statement_timestamp() LIMIT 4
+            ) pending
+        """,
+        )
+    width = demand["due"]
+    if width == 0:
+        return 0
+    if width == 1:
+        return int(await dispatch_one(pool))
+    results = await asyncio.gather(
+        *(dispatch_one(pool) for _ in range(width)), return_exceptions=True
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return sum(results)
+
+
 async def consume(pool):
     while True:
         try:
-            if not await dispatch_one(pool):
+            if not await dispatch_wave(pool):
                 await asyncio.sleep(0.25)
         except (Error, TimeoutError):
             log.exception("Database unavailable during dispatch, retrying")
