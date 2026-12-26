@@ -6,7 +6,7 @@ A FastAPI service for paid orders, nearby rider offers, live delivery tracking a
 
 Use synthetic data only. The free web service may need a minute to wake. The evaluation database is scheduled to expire on 24 January 2027. For the automated test hooks, use the service origin without `/docs` as the base URL.
 
-**Start with [the judge walkthrough](JUDGES.md)** for a two-minute explanation, an example race and questions to rehearse.
+See [how dispatch works](ARCHITECTURE.md) for the system diagram, data model and concurrency trade-offs.
 
 [![Dispatch checks](https://github.com/AkhilBisht-oops/tomato-live-dispatch/actions/workflows/test.yml/badge.svg)](https://github.com/AkhilBisht-oops/tomato-live-dispatch/actions/workflows/test.yml)
 
@@ -26,7 +26,7 @@ Open [Swagger UI](http://127.0.0.1:8000/docs), [OpenAPI JSON](http://127.0.0.1:8
 
 The demo submits a real order twice, checks unpaid rejection, signs a mock payment, drives the restaurant and rider, consumes the live stream, asks both support questions and completes delivery. The second submission must have the original ID. No credentials are printed.
 
-Open the [delivery tracker](http://127.0.0.1:8000/track/) to preview the route display. To track a live order, create actors and place an order through Swagger, then enter its ID and the customer's bearer token in the tracker. It plots the restaurant, rider and destination locally using GPS coordinates. The sample is labelled Preview. The page keeps the token out of URLs and browser storage.
+Open the [delivery tracker](http://127.0.0.1:8000/track/) to preview the route display. To track a live order, create actors and place an order through Swagger, then enter its ID and the customer's bearer token in the tracker. It plots the restaurant, rider and destination locally using GPS coordinates. Choose **Play sample delivery** to follow a simulated order without a token. The page keeps the token out of URLs and browser storage.
 
 ```powershell
 docker compose exec api python -m scripts.simulate
@@ -194,3 +194,24 @@ After deployment, set `BASE_URL` to your HTTPS service URL and supply the same `
 Keep `.env`, virtual environments and logs out of Git. To deploy this repository in Render, select **New → Blueprint**, select the repository, enter the webhook key from the competition brief for `WEBHOOK_SECRET` and confirm both plans are free before applying. If no free database is available, stop before accepting any paid resource. Verify `/health`, `/docs` and the signed demo against the deployment. A live evaluation endpoint allows anyone to mint synthetic actors, so isolate it from real data.
 
 [Render free limits](https://render.com/docs/free) include idle sleep after 15 minutes, a cold start that can take about a minute, and a database that expires after 30 days. Schedule deployment around judging. The queue survives an API restart but cannot dispatch while the service sleeps. This plan cannot guarantee always-on response times. [Render supports PostGIS](https://render.com/docs/postgresql-extensions). See the [Blueprint reference](https://render.com/docs/blueprint-spec) for plan settings.
+
+## Submission guide
+
+The [live API](https://tomato-live-dispatch-sguv.onrender.com/docs) provides an interactive Swagger interface. For test logins, use the evaluation actor request in [API contract](#api-contract) and authorize with the returned token for each role. Local administrators can use `python run.py admin`. Keep all tokens private.
+
+### Feature status
+
+The API implements JWT roles, idempotent orders, signed mock payments, location ingestion, asynchronous offers, explicit acceptance, SSE tracking, ETA and order support. Two-order pickup and support rate limiting are available. The five-second acceptance target remains inconsistent.
+
+Three public runs on commit `a378fca` used 100 riders and 300 orders each. Every delivery finished in under two minutes per run, with no observed duplicate assignments or capacity breaches. Database assignments within five seconds were 300, 300 and 274. The client received 299, 299 and 263 successful acceptance responses within five seconds.
+
+### AI usage log
+
+| Area | Assistance | Verification |
+| --- | --- | --- |
+| Code review and implementation | OpenAI Codex reviewed the backend and helped implement fixes for order handling, dispatch concurrency, recovery and database performance. | Database integration tests, concurrency checks and GitHub Actions |
+| Deployment and testing | Codex helped deploy to Render, inspect service logs and run the unchanged simulator. | Public smoke checks, three timed runs and authenticated readbacks of all 900 orders |
+| Tracking page | Codex updated the delivery steps, route display and sample walkthrough. | Desktop and mobile browser checks, including live updates and sample playback |
+| Documentation | Codex drafted architecture notes, a project summary and submission materials. | Based on the implementation and recorded benchmark results |
+
+The application uses a local intent classifier. Its order status and delay explanations come from authenticated database tools. No external language model is required at runtime.
