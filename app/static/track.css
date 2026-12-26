@@ -1,34 +1,50 @@
 * { box-sizing: border-box }
-body { margin: 0; color: #203629; background: #f7f7f2; font: 16px/1.5 system-ui,sans-serif }
+body { margin: 0; color: #253b31; background: #faf7f0; font: 16px/1.5 system-ui,sans-serif }
 header, main { width: min(1080px,92%); margin: auto }
 header, strong, .title, .legend { display: flex; align-items: center; justify-content: space-between }
-header { padding: 22px 0; border-bottom: 1px solid #dde3da }
-strong { gap: 7px; font-size: 24px; letter-spacing: -1px }
+header { padding: 18px 0; border-bottom: 1px solid #dde3da }
+strong { gap: 7px; font-size: 27px; letter-spacing: -1px }
 strong svg { width: 36px }
-a { color: inherit; font-weight: 600; font-size: 14px }
-.title { margin: 44px 0 24px; gap: 12px }
+a { color: inherit; font-weight: 600; font-size: 14px; text-underline-offset: 4px }
+.title { margin: 32px 0 22px; gap: 12px; flex-direction: row-reverse }
 h1,h2 { margin: 0; line-height: 1.15; letter-spacing: -.04em }
-h1 { font-size: clamp(28px, 5vw, 48px) }
-#connection { background: #e4e8e0; padding: 5px 14px; font-size: 13px; font-weight: bold; border-radius: 20px }
-#connection.live { background: #cbf3de; color: #18694b }
-.layout { display: grid; grid-template-columns: 1.75fr 1fr; gap: 24px; margin-bottom: 40px }
-section { background: white; padding: clamp(18px, 3vw, 30px); border-radius: 22px; border: 1px solid #dde3da }
+h1 { font: bold clamp(30px,4vw,47px)/1.08 Georgia,serif; letter-spacing: -.035em }
+#connection { background: #ffe8d8; padding: 5px 14px; font-size: 13px; font-weight: bold; border-radius: 20px; flex: none; color: #923c21 }
+#connection.live { background: #cbf3de; color: #155c3a }
+.layout { display: grid; grid-template-columns: 1.75fr 1fr; gap: 24px; margin-bottom: 40px; align-items: start }
+section { background: white; padding: clamp(18px, 3vw, 30px); border-radius: 22px; border: 1px solid #dde3da; border-color: #e4ded1; box-shadow: 0 4px 16px #46260c06 }
 p, small { color: #57675d }
 p { font-size: 15px }
-.figures { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 8px }
+.figures { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 8px; margin: 26px 0 0 }
 b { display: block; font-size: clamp(16px, 2.4vw, 25px); letter-spacing: -.03em }
-#plot { display: block; width: 100%; background: #f0f4ed; border-radius: 14px; margin: 24px 0 12px }
+#plot { display: block; width: 100%; background: #faf7f0; border-radius: 14px; margin: 24px 0 12px; margin-top: 15px }
 .legend { font-size: 14px; justify-content: center; gap: 18px }
 .legend span:nth-child(2), #message { color: #be311d }
 .legend span:last-child { color: #18694b }
-#note { text-align: center; font-size: 14px; margin-bottom: 0 }
+#note { text-align: center; font-size: 14px; margin-bottom: 0; margin-top: 13px }
 label { display: block; font-weight: 600; font-size: 14px; margin: 20px 0 6px }
 input,button { font: inherit; width: 100%; padding: 12px; border: 1px solid #c8d1c6; border-radius: 10px }
 button { background: #ce321c; font-weight: bold; color: white; cursor: pointer; margin: 24px 0 6px; border: none }
 button:hover { background: #ac2917 }
 #stop { background: #203629 }
+[hidden] { display: none !important }
+h2 { font: bold 30px/1.14 Georgia,serif }
+#steps { display: flex; padding: 0; margin: 0 -3%; list-style: none; font-size: 13px; color: #657168 }
+#steps li { position: relative; flex: 1; text-align: center }
+#steps li::before { content: ""; display: block; width: 12px; height: 12px; background: #dedfd7; margin: 4px auto 9px; border-radius: 50%; position: relative; z-index: 1 }
+#steps li + li::after { content: ""; width: 100%; height: 2px; position: absolute; right: 50%; top: 9px; background: #dedfd7 }
+#steps .done::before, #steps .done::after { background: #1c7150 }
+#steps [aria-current] { font-weight: 700; color: #1c7150 }
+#steps [aria-current]::before { box-shadow: 0 0 0 4px #cbefdd }
+#demo { text-align: center }
+#replay { background: transparent; color: #a33220; text-decoration: underline; text-underline-offset: 4px; padding: 9px; margin: 5px 0 0; font-size: 14px; width: auto }
+:focus-visible { outline: 3px solid #287e60; outline-offset: 3px }
 @media (max-width: 760px) {
   .layout { grid-template-columns: 1fr; gap: 16px }
-  .title { margin: 24px 0 18px }
   .legend { font-size: 12px; gap: 10px }
+  .title { flex-direction: column; align-items: start; gap: 8px; margin: 20px 0 }
+  #steps { font-size: 11px }
+  .figures { grid-template-columns: 1fr 1.2fr 1fr; margin-top: 16px }
+  .figures small { font-size: 11px }
+  #connection { font-size: 12px }
 }

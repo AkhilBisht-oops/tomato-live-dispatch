@@ -2,7 +2,27 @@
 
 const byId = id => document.getElementById(id);
 const terminal = status => ["CANCELLED", "DELIVERED"].includes(status);
-let active;
+let active, timer;
+const stages = ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED"];
+const headlines = {
+  PLACED: "We’ve received your order.",
+  ACCEPTED: "The restaurant accepted your order.",
+  READY: "Your food is ready for pickup.",
+  PICKED_UP: "Your food is on its way.",
+  DELIVERED: "Your order has arrived. Enjoy!",
+  CANCELLED: "Your order was cancelled.",
+};
+
+function progress(status) {
+  byId("headline").textContent = headlines[status] || "Track your order";
+  const index = stages.indexOf(status);
+  byId("steps").hidden = index < 0;
+  [...byId("steps").children].forEach((step, i) => {
+    step.classList.toggle("done", i <= index);
+    if (i === index) step.setAttribute("aria-current", "step");
+    else step.removeAttribute("aria-current");
+  });
+}
 
 function connection(label) {
   byId("connection").textContent = label;
@@ -28,29 +48,39 @@ function plot(shop, home, rider, pickedUp) {
     byId(key).style.display = coords[i] ? "" : "none";
     if (coords[i]) byId(key).setAttribute("transform", "translate(" + coords[i] + ")");
   });
+  byId("past").setAttribute("d", pickedUp && rider ? "M" + coords[0] + " L" + coords[2] : "");
   const route = pickedUp ? [coords[2], coords[1]] : [coords[2], coords[0], coords[1]];
   byId("line").setAttribute("d", "M" + route.filter(Boolean).join(" L"));
 }
 
 function render(data) {
   const {status, rider_location: rider, eta_minutes: eta, distance_m: meters} = data;
+  progress(status);
   byId("stage").textContent = status[0] + status.slice(1).toLowerCase().replace("_", " ");
   byId("eta").textContent = eta == null ? "—" : eta + " min";
   byId("distance").textContent = meters == null ? "—" : meters < 1000
     ? meters + " m" : (meters / 1000).toFixed(1) + " km";
   plot(data.restaurant_location, data.delivery_location, rider, status === "PICKED_UP");
-  byId("note").textContent = terminal(status) ? "Tracking ended. Rider location hidden."
+  byId("note").textContent = terminal(status) ? "Tracking has ended. Your rider’s location is now private."
     : rider ? "Last rider update at " + new Date(rider.seen_at).toLocaleTimeString()
-    : data.rider_id ? "Waiting for a fresh rider location." : "Waiting for rider assignment.";
+    : data.rider_id ? "Your rider is assigned. Waiting for a location update."
+    : status === "READY" ? "Looking for a rider near the restaurant."
+    : "You’ll see your rider here once they’re assigned.";
+  if (terminal(status)) byId("line").removeAttribute("d");
 }
 
 function reset() {
+  progress(null);
+  byId("past").removeAttribute("d");
   for (const id of ["stage", "eta", "distance", "note"]) byId(id).textContent = "—";
   for (const id of ["shop", "home", "rider"]) byId(id).style.display = "none";
   byId("line").removeAttribute("d");
 }
 
 function busy(value) {
+  clearInterval(timer);
+  byId("demo").hidden = value;
+  byId("replay").textContent = "Play sample delivery";
   byId("connect").hidden = value;
   byId("stop").hidden = !value;
   byId("order").disabled = byId("token").disabled = value;
@@ -71,6 +101,8 @@ byId("form").onsubmit = async event => {
     const response = await fetch("/api/orders/" + byId("order").value + "/track", {
       signal: active.signal, headers: {Authorization: "Bearer " + token}, cache: "no-store",
     });
+    if (response.status === 403) throw new Error("This order belongs to another account. Check the order ID and customer token.");
+    if (response.status === 401) throw new Error("This token is invalid or has expired. Try a fresh customer token.");
     if (!response.ok) throw new Error((await response.json()).error.message);
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";
@@ -102,10 +134,39 @@ byId("form").onsubmit = async event => {
   }
 };
 
-render({
-  status: "PICKED_UP", restaurant_location: {lat: 17.385, lng: 78.4867},
-  delivery_location: {lat: 17.403, lng: 78.5207},
-  rider_location: {lat: 17.395, lng: 78.5012, seen_at: Date.now()},
-  eta_minutes: 7, distance_m: 2253,
-});
-byId("note").textContent = "Sample route · Connect an order to follow its rider.";
+// The walkthrough is local. It never creates orders or contacts the API.
+function example(step) {
+  const status = stages[step];
+  const travelling = status === "PICKED_UP";
+  render({
+    status, restaurant_location: {lat: 17.385, lng: 78.4867},
+    delivery_location: {lat: 17.403, lng: 78.5207},
+    rider_location: travelling ? {lat: 17.395, lng: 78.5012, seen_at: Date.now()} : null,
+    eta_minutes: travelling ? 7 : null, distance_m: travelling ? 2253 : null,
+  });
+  connection("Sample order");
+  byId("note").textContent = [
+    "Waiting for the restaurant to accept the order.",
+    "The kitchen is preparing the food.",
+    "The food is packed. We’re looking for a nearby rider.",
+    "The rider has picked up the food and is heading to your address.",
+    "Delivery complete. That’s the end of this sample.",
+  ][step];
+}
+
+byId("replay").onclick = () => {
+  if (active) return;
+  byId("message").textContent = "";
+  clearInterval(timer);
+  let step = 0;
+  example(step);
+  byId("replay").textContent = "Restart sample";
+  timer = setInterval(() => {
+    example(++step);
+    if (step === stages.length - 1) {
+      clearInterval(timer);
+      byId("replay").textContent = "Play sample again";
+    }
+  }, 2300);
+};
+example(3);
