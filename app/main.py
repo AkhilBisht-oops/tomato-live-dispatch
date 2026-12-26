@@ -14,6 +14,7 @@ from starlette.exceptions import HTTPException
 from . import auth, dispatch, operations, orders, payments, riders, support, tracking
 from .db import enabled, initialize, make_pool
 from .evaluation import cancel_interrupted_benchmark
+from .feeds import Feed, inboxes, positions
 
 
 @asynccontextmanager
@@ -41,7 +42,13 @@ async def lifespan(app: FastAPI):
         app.state.assignment_times = riders.AssignmentTimes()
         app.state.verified_tokens = OrderedDict()
         app.state.updates = tracking.Updates()
-        tasks = [asyncio.create_task(app.state.updates.listen(), name="tracking")]
+        app.state.inboxes = Feed(feeds, inboxes)
+        app.state.positions = Feed(feeds, positions)
+        tasks = [
+            asyncio.create_task(app.state.updates.listen(), name="tracking"),
+            asyncio.create_task(app.state.inboxes.run(), name="inboxes"),
+            asyncio.create_task(app.state.positions.run(), name="positions"),
+        ]
         if enabled("RUN_WORKER", "true"):
             tasks.append(
                 asyncio.create_task(

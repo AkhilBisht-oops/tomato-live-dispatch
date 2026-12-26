@@ -135,6 +135,12 @@ An example error is `{"error":{"code":409,"message":"Payment required before acc
 
 ### Dispatch, batching and rate limits
 
+GPS writes and inbox reads have independent queues. Each consumer groups up to 64 requests already waiting, with no timer. Consecutive updates to one rider go into successive statements so each ping is acknowledged after its own write commits. Every inbox request reads current offers from PostgreSQL and returns only its rider's rows. The health endpoint monitors both consumers.
+
+Pickup and delivery each use one guarded SQL statement. Delivery frees the rider's slot and wakes a waiting job in the same transaction. When a capacity retry is due, the worker uses the original READY time to keep older orders ahead of new arrivals. It reserves the slot, updates the job and signals the rider in one statement.
+
+For assignments taking at least four seconds from READY, a `Slow assignment` line records the total and each stage for that claim in milliseconds. It omits rider and order IDs so operators can diagnose individual delays without logging customer data.
+
 At startup the service warms two PostgreSQL pools. Four connections are reserved for GPS and offer inbox traffic, and up to eight handle order transactions, dispatch and other requests. The separate notification listener has one connection. A guarded READY update and its queue insert share a single statement. The worker starts a notified job immediately. Rider acceptance calls `tomato_claim` in PostgreSQL, where the order and GPS locks, expiry check, assignment and recovery deadline share one transaction.
 
 Each group of 100 successful claims emits a `Dispatch timings` log line with median, 95th percentile and maximum milliseconds. `ready_to_offer` includes waiting for capacity. `offer_to_claim_request` covers the time until PostgreSQL receives the acceptance statement, including polling, rider response, network transit and any wait for a connection. `claim_sql` measures the time inside PostgreSQL until assignment. `accept_handler` measures the overlapping application interval through the database response. These aggregate logs contain no identifiers. The benchmark includes the HTTP response to the client.

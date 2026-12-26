@@ -148,29 +148,25 @@ STEPS = {
 }
 
 
-async def release_slot(conn, order):
-    """Move one waiting job forward on a release. Only the worker can offer it."""
-    await conn.execute(
-        """
-        WITH released AS (
-            UPDATE offers SET state=%s
-            WHERE order_id=%s AND state IN ('OPEN','ASSIGNED') RETURNING rider_id
-        )
+# The release and the wake-up are part of the same transaction. A waiter
+# competes by the original READY time, even after several capacity retries.
+RELEASE_SLOT = """
+    released AS (
+        UPDATE offers f SET state=%s FROM changed c
+        WHERE f.order_id=c.id AND f.state IN ('OPEN','ASSIGNED') RETURNING f.order_id
+    ), woken AS (
         UPDATE jobs SET due_at=clock_timestamp()
         WHERE order_id=(
             SELECT j.order_id FROM jobs j JOIN orders o ON o.id=j.order_id
+            JOIN changed c ON o.restaurant_id=c.restaurant_id
             WHERE j.last_result='NO_RIDER_AVAILABLE' AND j.due_at>statement_timestamp()
-              AND o.restaurant_id=%s AND EXISTS (SELECT 1 FROM released)
+              AND j.order_id<>c.id
+              AND EXISTS (SELECT 1 FROM released)
             ORDER BY o.ready_at,j.order_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
         )
         RETURNING pg_notify('tomato_dispatch','')
-        """,
-        (
-            "DONE" if order["status"] == "DELIVERED" else "CANCELLED",
-            order["id"],
-            order["restaurant_id"],
-        ),
     )
+"""
 
 
 @router.post("/{id}/refund", response_model=OrderView)
@@ -197,30 +193,43 @@ async def confirm_refund(id: UUID, body: RefundConfirmation, user: User, request
     return display(row)
 
 
-async def restaurant_step(pool, oid, target, user):
-    """A guarded update serializes concurrent requests and queues READY atomically."""
+async def advance(pool, oid, target, user):
+    """Apply a legal forward step and all its side effects in a single statement."""
     previous, role, field = STEPS[target]
     user.require(role)
-    sql = f"""
+    # Both identifiers come from the fixed STEPS table, never from client input.
+    changed = f"""
         UPDATE orders SET status=%s, {field}=clock_timestamp()
-        WHERE id=%s AND restaurant_id=%s AND status=%s AND paid_at IS NOT NULL
+        WHERE id=%s AND {role}_id=%s AND status=%s AND paid_at IS NOT NULL
         RETURNING id,customer_id,restaurant_id,rider_id,status,total,
             created_at,paid_at,refunded_at,ready_at,assigned_at
     """
+    args = (target, oid, user.id, previous)
+    sql = changed
     if target == "READY":
         sql = f"""
-            WITH changed AS ({sql}), queued AS (
+            WITH changed AS ({changed}), queued AS (
                 INSERT INTO jobs(order_id) SELECT id FROM changed
                 RETURNING pg_notify('tomato_dispatch','')
             ) SELECT * FROM changed
         """
+    elif target == "PICKED_UP":
+        sql = f"""
+            WITH changed AS ({changed}), removed AS (
+                DELETE FROM jobs j USING changed c WHERE j.order_id=c.id
+            ) SELECT * FROM changed
+        """
+    elif target == "DELIVERED":
+        sql = f"WITH changed AS ({changed}), {RELEASE_SLOT} SELECT * FROM changed"
+        args += ("DONE",)
     async with single_statement(pool) as conn:
-        row = await one(conn, sql, (target, oid, user.id, previous))
+        row = await one(conn, sql, args)
         if row:
             return display(row)
-        # The common success path takes one trip. On rejection, explain why.
+        # Failed guards must never release capacity, remove jobs or change status.
         order = await get_row(conn, oid)
-        user.require(role, order["restaurant_id"])
+        if order[role + "_id"] != user.id:
+            raise HTTPException(403, "Wrong role or actor for this step")
         if order["status"] == previous and not order["paid_at"]:
             raise HTTPException(409, "Payment required before acceptance")
         raise HTTPException(409, f"Expected {previous} before {target}")
@@ -229,48 +238,30 @@ async def restaurant_step(pool, oid, target, user):
 @router.post("/{id}/status", response_model=OrderView)
 async def change_status(id: UUID, body: Transition, user: User, request: Request):
     target = body.status
-    if target in ("ACCEPTED", "READY"):
-        return await restaurant_step(request.app.state.pool, id, target, user)
-    async with request.app.state.pool.connection() as conn:
+    pool = request.app.state.pool
+    if target in STEPS:
+        return await advance(pool, id, target, user)
+    if target != "CANCELLED":
+        raise HTTPException(409, "Illegal transition")
+    async with pool.connection() as conn:
+        row = await get_row(conn, id, lock=True)
+        if user.role != "admin":
+            if user.role not in ("customer", "restaurant"):
+                raise HTTPException(403, "Only the customer, restaurant or admin may cancel")
+            user.require(user.role, row[user.role + "_id"])
+        allowed = {"PLACED"} if user.role == "customer" else {"PLACED", "ACCEPTED", "READY"}
+        if row["status"] not in allowed:
+            raise HTTPException(409, "Cancellation no longer allowed")
         row = await one(
             conn,
-            """SELECT customer_id, restaurant_id, rider_id, status, paid_at
-               FROM orders WHERE id=%s FOR UPDATE""",
-            (id,),
+            f"""
+            WITH changed AS (
+                UPDATE orders SET status='CANCELLED',finished_at=clock_timestamp()
+                WHERE id=%s RETURNING *
+            ), removed AS (
+                DELETE FROM jobs j USING changed c WHERE j.order_id=c.id
+            ), {RELEASE_SLOT} SELECT * FROM changed
+            """,
+            (id, "CANCELLED"),
         )
-        if not row:
-            raise HTTPException(404, "Order not found")
-        if target == "CANCELLED":
-            if user.role != "admin":
-                if user.role not in ("customer", "restaurant"):
-                    raise HTTPException(403, "Only the customer, restaurant or admin may cancel")
-                user.require(user.role, row[user.role + "_id"])
-            allowed = {"PLACED"} if user.role == "customer" else {"PLACED", "ACCEPTED", "READY"}
-            if row["status"] not in allowed:
-                raise HTTPException(409, "Cancellation no longer allowed")
-            field = "finished_at"
-        else:
-            if target not in STEPS:
-                raise HTTPException(409, "Illegal transition")
-            previous, role, field = STEPS[target]
-            if user.role != role or row[role + "_id"] != user.id:
-                raise HTTPException(403, "Wrong role or actor for this step")
-            if row["status"] != previous:
-                raise HTTPException(409, f"Expected {previous} before {target}")
-            if not row["paid_at"]:
-                raise HTTPException(409, "Payment required before acceptance")
-
-        # The column name only comes from the constant allow-list above.
-        update = f"""
-            UPDATE orders SET status=%s, {field}=clock_timestamp()
-            WHERE id=%s RETURNING id,customer_id,restaurant_id,rider_id,status,total,
-                created_at,paid_at,refunded_at,ready_at,assigned_at
-        """
-        params = (target, id)
-        if target in ("PICKED_UP", "CANCELLED"):
-            update = f"WITH removed AS (DELETE FROM jobs WHERE order_id=%s) {update}"
-            params = (id, target, id)
-        row = await one(conn, update, params)
-        if target in ("CANCELLED", "DELIVERED"):
-            await release_slot(conn, row)
     return display(row)

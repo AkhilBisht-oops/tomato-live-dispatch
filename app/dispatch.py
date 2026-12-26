@@ -34,6 +34,24 @@ NEAREST = """
     LIMIT 1 FOR UPDATE OF s SKIP LOCKED
 """
 
+# An empty search and a contested slot have different outcomes. Back off only
+# for an empty search. A concurrent winner should trigger an immediate retry.
+RESERVE = f"""
+    WITH candidate AS ({NEAREST}),
+    reserved AS (
+        INSERT INTO offers(order_id,rider_id,slot)
+        SELECT %s,rider_id,slot FROM candidate
+        ON CONFLICT DO NOTHING RETURNING rider_id,expires_at
+    )
+    UPDATE jobs j SET
+        due_at=COALESCE(r.expires_at, clock_timestamp()+interval '1 second'),
+        last_result=CASE WHEN r.rider_id IS NULL THEN 'NO_RIDER_AVAILABLE' ELSE 'OFFERED' END
+    FROM (SELECT 1) AS anchor LEFT JOIN reserved r ON true
+    WHERE j.order_id=%s AND (r.rider_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM candidate))
+    RETURNING j.order_id,
+        CASE WHEN r.rider_id IS NOT NULL THEN pg_notify('tomato_offers',r.rider_id::text) END
+"""
+
 
 async def check_assignment(conn, job):
     """Keep a READY assignment while the rider is reporting. The order is locked first."""
@@ -71,7 +89,9 @@ async def dispatch_one(pool):
             SELECT o.id,o.restaurant_id,o.rider_id,o.assigned_at,j.last_result
             FROM jobs j JOIN orders o ON o.id=j.order_id
             WHERE j.due_at <= statement_timestamp() AND o.status='READY'
-            ORDER BY j.due_at,j.order_id LIMIT 1 FOR UPDATE OF o,j SKIP LOCKED
+            ORDER BY CASE WHEN j.last_result='NO_RIDER_AVAILABLE'
+                          THEN o.ready_at ELSE j.due_at END,
+                     j.due_at,j.order_id LIMIT 1 FOR UPDATE OF o,j SKIP LOCKED
             """,
         )
         if not job:
@@ -97,30 +117,7 @@ async def reserve_offer(conn, oid, restaurant_id):
     # Bound the work per transaction. On exhaustion the job remains due.
     radius = int(os.getenv("RADIUS_METERS", "5000"))
     for _ in range(8):
-        candidate = await one(conn, NEAREST, (radius, oid, restaurant_id))
-        if not candidate:
-            await conn.execute(
-                """
-                UPDATE jobs SET due_at=clock_timestamp()+interval '1 second',
-                                last_result='NO_RIDER_AVAILABLE' WHERE order_id=%s
-                """,
-                (oid,),
-            )
-            return
-        offer = await one(
-            conn,
-            """
-            WITH reserved AS (
-                INSERT INTO offers(order_id,rider_id,slot) VALUES(%s,%s,%s)
-                ON CONFLICT DO NOTHING RETURNING order_id,rider_id,expires_at
-            )
-            UPDATE jobs j SET due_at=r.expires_at,last_result='OFFERED'
-            FROM reserved r WHERE j.order_id=r.order_id
-            RETURNING pg_notify('tomato_offers',r.rider_id::text)
-            """,
-            (oid, candidate["rider_id"], candidate["slot"]),
-        )
-        if offer:
+        if await one(conn, RESERVE, (radius, oid, restaurant_id, oid, oid)):
             return
 
 

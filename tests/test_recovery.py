@@ -150,13 +150,17 @@ async def test_slot_conflict_retries_before_releasing_order(client, monkeypatch)
 
     async def stale_search(conn, query, params=()):
         nonlocal stale
-        if query == dispatch.NEAREST and stale:
+        if query == dispatch.RESERVE and stale:
             stale = False
-            return {"rider_id": riders[0]["id"], "slot": 1}
+            # Override only the candidate, so the real unique constraint and
+            # retry logic still handle the lost claim in PostgreSQL.
+            query = query.replace(dispatch.NEAREST, "SELECT %s::uuid AS rider_id,1 AS slot")
+            params = (riders[0]["id"], *params[3:])
         return await real_one(conn, query, params)
 
     monkeypatch.setattr(dispatch, "one", stale_search)
     await race(1)
+    assert not stale
     assert await offers(client, riders[0]) == [first]
     (replacement,) = await offers(client, riders[1])
     assert replacement["order_id"] == second["id"]

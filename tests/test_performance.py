@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import AsyncExitStack
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -217,3 +217,122 @@ async def test_slot_release_requeues_oldest_without_inline_dispatch(client, rele
     assert await race(1) == [True]
     assert (await offers(client, rider))[0]["order_id"] == oldest["id"]
     assert await race(1) == [False]
+
+
+async def test_older_capacity_retry_beats_a_newer_due_order(client):
+    buyers, shop, (rider,) = await seed(client, 1, 1)
+    oldest = await ready(client, buyers[0], shop)
+    await race(1)  # No GPS yet, so this order enters the retry queue.
+    await ready(client, buyers[1], shop)
+    async with app.state.pool.connection() as conn:
+        # A newly arrived order is already due when the first retry becomes due.
+        await conn.execute(
+            "UPDATE jobs SET due_at=clock_timestamp() WHERE order_id=%s", (oldest["id"],)
+        )
+    await ping(client, rider, 12.97)
+    assert await race(1) == [True]
+    (offer,) = await offers(client, rider)
+    assert offer["order_id"] == oldest["id"]
+
+
+async def test_only_successful_rider_transition_can_release_a_slot(client):
+    buyers, shop, (rider, other) = await seed(client, 2, 1)
+    await ping(client, rider, 12.97)
+    first = await ready(client, buyers[0], shop)
+    await race(1)
+    (offer,) = await offers(client, rider)
+    (await take(client, rider, offer)).raise_for_status()
+    waiting = await ready(client, buyers[1], shop)
+    await race(1)
+    async with app.state.pool.connection() as conn:
+        await conn.execute("UPDATE jobs SET due_at=now()+interval '1 minute'")
+    assert (await step(client, first, other, "PICKED_UP")).status_code == 403
+    assert (await step(client, first, rider, "DELIVERED")).status_code == 409
+    async with app.state.pool.connection() as conn:
+        assert (await one(conn, "SELECT count(*) AS n FROM jobs"))["n"] == 2
+    for status in ("PICKED_UP", "DELIVERED"):
+        assert (await step(client, first, other, status)).status_code == 403
+        assert await race(1) == [False]
+        responses = await asyncio.gather(*(step(client, first, rider, status) for _ in range(8)))
+        assert sorted(r.status_code for r in responses) == [200] + [409] * 7
+    assert await race(1) == [True]
+    (replacement,) = await offers(client, rider)
+    assert replacement["order_id"] == waiting["id"]
+
+
+async def test_feed_bursts_keep_riders_separate_and_apply_pings_in_order(client, monkeypatch):
+    buyers, shop, riders = await seed(client, 6, 1)
+    sizes = []
+    positions = app.state.positions
+    query = positions.query
+
+    async def measured(pool, batch):
+        sizes.append(len(batch))
+        return await query(pool, batch)
+
+    monkeypatch.setattr(positions, "query", measured)
+    await asyncio.gather(
+        *(ping(client, rider, 12.971 + i / 1000) for i, rider in enumerate(riders)),
+        ping(client, riders[-1], 12.97),
+    )
+    assert max(sizes) > 1 and sum(sizes) == 7
+    order = await ready(client, buyers[0], shop)
+    await race(1)
+    inboxes = await asyncio.gather(*(offers(client, r) for r in riders))
+    assert all(not inbox for inbox in inboxes[:-1])
+    (offer,) = inboxes[-1]
+    assert offer["order_id"] == order["id"]
+    (await take(client, riders[-1], offer)).raise_for_status()
+    assert await offers(client, riders[-1]) == []
+
+
+async def test_feed_recovers_after_cancelled_request_and_query_error(client, monkeypatch):
+    _, _, (first, second) = await seed(client)
+    feed = app.state.inboxes
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def failing(pool, batch):
+        entered.set()
+        await release.wait()
+        raise RuntimeError("Query failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(feed, "query", failing)
+        cancelled = asyncio.create_task(offers(client, first))
+        failed = asyncio.create_task(offers(client, second))
+        await asyncio.wait_for(entered.wait(), 2)
+        cancelled.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        with pytest.raises(RuntimeError, match="Query failed"):
+            await asyncio.wait_for(failed, 2)
+    assert await asyncio.wait_for(offers(client, second), 2) == []
+
+
+async def test_distinct_concurrent_events_pay_only_once(client):
+    buyers, shop, _ = await seed(client)
+    order = (await place(client, buyers[0], shop)).raise_for_status().json()
+    responses = await asyncio.gather(
+        *(client.post(HOOK, **payment(order, str(uuid4()))) for _ in range(12))
+    )
+    assert sorted(r.status_code for r in responses) == [200] + [409] * 11
+    async with app.state.pool.connection() as conn:
+        assert (await one(conn, "SELECT count(*) AS n FROM payments"))["n"] == 1
+
+
+async def test_slow_assignment_logs_stages_without_identifiers(caplog):
+    ready_at = datetime.now(UTC)
+    row = {
+        "id": uuid4(),
+        "ready_at": ready_at,
+        "offered_at": ready_at + timedelta(seconds=1),
+        "received_at": ready_at + timedelta(seconds=3),
+        "assigned_at": ready_at + timedelta(seconds=4),
+    }
+    with caplog.at_level("INFO", logger="uvicorn.error"):
+        rider_api.AssignmentTimes().record(row, rider_api.time.monotonic())
+    assert (
+        "total=4000 ready_to_offer=1000 offer_to_claim_request=2000 claim_sql=1000" in caplog.text
+    )
+    assert str(row["id"]) not in caplog.text

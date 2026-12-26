@@ -8,9 +8,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
-from .db import one
+from .db import one, single_statement
 from .models import Payment
-from .orders import get_row
 
 router = APIRouter()
 
@@ -43,25 +42,35 @@ async def verify(request: Request, x_signature: Annotated[str | None, Header()] 
 async def webhook(event: Payment, request: Request):
     """Apply one payment per order. Replays return 409 with no further side effects."""
     data = event.data
-    async with request.app.state.pool.connection() as conn:
-        order = await get_row(conn, data.order_id, lock=True)
-        if order["total"] != data.amount:
-            raise HTTPException(409, "Payment amount differs from order total")
-        if order["status"] == "CANCELLED":
-            raise HTTPException(409, "Order cancelled")
-        if order["paid_at"]:
-            raise HTTPException(409, "Payment already recorded")
-        added = await one(
+    # Serialize with cancellation and other payments for this order. Only a
+    # newly inserted event can mark it paid. No network pauses between locks.
+    async with single_statement(request.app.state.pool) as conn:
+        order = await one(
             conn,
             """
-            INSERT INTO payments(event_id,order_id,amount) VALUES(%s,%s,%s)
-            ON CONFLICT DO NOTHING RETURNING event_id
+            WITH target AS (
+                SELECT id,total,status,paid_at FROM orders WHERE id=%s FOR UPDATE
+            ), added AS (
+                INSERT INTO payments(event_id,order_id,amount)
+                SELECT %s,id,total FROM target
+                WHERE total=%s AND status<>'CANCELLED' AND paid_at IS NULL
+                ON CONFLICT DO NOTHING RETURNING order_id
+            ), paid AS (
+                UPDATE orders o SET paid_at=clock_timestamp()
+                FROM added a WHERE o.id=a.order_id RETURNING o.id
+            )
+            SELECT t.*, EXISTS (SELECT 1 FROM paid) AS applied FROM target t
             """,
-            (event.id, data.order_id, data.amount),
+            (data.order_id, event.id, data.amount),
         )
-        if not added:
-            raise HTTPException(409, "Event ID already used")
-        await conn.execute(
-            "UPDATE orders SET paid_at=clock_timestamp() WHERE id=%s", (data.order_id,)
-        )
+    if not order:
+        raise HTTPException(404, "Order not found")
+    if order["total"] != data.amount:
+        raise HTTPException(409, "Payment amount differs from order total")
+    if order["status"] == "CANCELLED":
+        raise HTTPException(409, "Order cancelled")
+    if order["paid_at"]:
+        raise HTTPException(409, "Payment already recorded")
+    if not order["applied"]:
+        raise HTTPException(409, "Event ID already used")
     return {"received": True, "duplicate": False}

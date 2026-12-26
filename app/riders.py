@@ -61,30 +61,14 @@ router = APIRouter(prefix="/api/riders", tags=["Riders"], route_class=FeedRoute)
 async def location(id: UUID, body: Point, request: Request, user: User):
     """The server clock determines freshness. Keep one indexed point per rider."""
     user.require("rider", id)
-    async with request.app.state.feeds.connection() as conn:
-        return await one(
-            conn,
-            """
-            INSERT INTO positions(rider_id,point)
-            VALUES(%s,ST_SetSRID(ST_MakePoint(%s,%s),4326)::geography)
-            ON CONFLICT(rider_id) DO UPDATE SET point=excluded.point, seen_at=clock_timestamp()
-            RETURNING rider_id,seen_at
-            """,
-            (id, body.lng, body.lat),
-        )
+    updated = await request.app.state.positions.submit(id, body)
+    if not updated:
+        raise HTTPException(404, "Rider not found")
+    return updated
 
 
-async def open_offers(pool, rider_id):
-    async with pool.connection() as conn:
-        return await many(
-            conn,
-            """
-            SELECT id AS offer_id,order_id FROM offers
-            WHERE rider_id=%s AND state='OPEN' AND expires_at>clock_timestamp()
-            ORDER BY created_at
-            """,
-            (rider_id,),
-        )
+async def open_offers(feed, rider_id):
+    return await feed.submit(rider_id)
 
 
 @router.get("/{id}/offers", response_model=Inbox)
@@ -98,7 +82,7 @@ async def offers(
     user.require("rider", id)
     state = request.app.state
     if not wait_seconds:
-        return {"offers": await open_offers(state.feeds, id)}
+        return {"offers": await open_offers(state.inboxes, id)}
 
     # Subscribe before reading so an offer cannot fall between the read and wait.
     # No connection is checked out while the rider waits for a notification.
@@ -110,7 +94,7 @@ async def offers(
         while True:
             flag.clear()
             listening = state.updates.listening.is_set()
-            rows = await open_offers(state.feeds, id)
+            rows = await open_offers(state.inboxes, id)
             remaining = deadline - time.monotonic()
             valid_for = user.expires_at - time.time()
             if valid_for <= 0:
@@ -129,7 +113,7 @@ async def offers(
 
 
 class AssignmentTimes:
-    """Log aggregate timing only. No order IDs, coordinates or credentials."""
+    """Log timing only. No order IDs, coordinates or credentials."""
 
     def __init__(self):
         self.samples = []
@@ -140,6 +124,13 @@ class AssignmentTimes:
         response = (row["received_at"] - row["offered_at"]).total_seconds()
         claim = (row["assigned_at"] - row["received_at"]).total_seconds()
         handler = time.monotonic() - request_start
+        total = (row["assigned_at"] - row["ready_at"]).total_seconds()
+        if total >= 4:
+            logging.getLogger("uvicorn.error").info(
+                "Slow assignment ms total=%d ready_to_offer=%d offer_to_claim_request=%d "
+                "claim_sql=%d accept_handler=%d",
+                *(round(t * 1000) for t in (total, dispatch, response, claim, handler)),
+            )
         self.samples.append((dispatch, response, claim, handler))
         if len(self.samples) == 100:
             fields = ("ready_to_offer", "offer_to_claim_request", "claim_sql", "accept_handler")
@@ -155,6 +146,7 @@ class AssignmentTimes:
 
 @router.post("/{id}/offers/{offerId}/accept", response_model=OrderView)
 async def accept(id: UUID, offerId: UUID, request: Request, user: User):
+    """Claim an open offer. Use ready_at and assigned_at to measure dispatch latency."""
     user.require("rider", id)
     start = time.monotonic()
     try:

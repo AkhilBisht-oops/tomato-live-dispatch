@@ -60,7 +60,7 @@ The rider can wait for new offers with `GET /api/riders/{id}/offers?wait_seconds
 
 ### 5. How does the nearest rider win?
 
-Read [riders.py](app/riders.py) and the `NEAREST` query in [dispatch.py](app/dispatch.py). Each ping overwrites the previous position for that rider. PostGIS stores a geographic point and uses a spatial index to narrow the radius search.
+Read [riders.py](app/riders.py), [feeds.py](app/feeds.py) and the `NEAREST` query in [dispatch.py](app/dispatch.py). A burst of GPS pings can share one SQL statement for up to 64 distinct riders. Each ping overwrites the previous position for that rider. PostGIS stores a geographic point and uses a spatial index to narrow the radius search.
 
 | Rider | Distance | Last ping | Free slots | Decision |
 |---|---:|---:|---:|---|
