@@ -321,6 +321,26 @@ async def test_distinct_concurrent_events_pay_only_once(client):
         assert (await one(conn, "SELECT count(*) AS n FROM payments"))["n"] == 1
 
 
+async def test_fresh_search_skips_offline_neighbours_and_full_slots(client):
+    buyers, shop, (offline, near, farther, distant) = await seed(client, 4, 2)
+    for rider, lat in ((offline, 12.97), (near, 12.971), (farther, 12.972), (distant, 14)):
+        await ping(client, rider, lat)
+    async with app.state.pool.connection() as conn:
+        await conn.execute(
+            "UPDATE positions SET seen_at=now()-interval '60 seconds' WHERE rider_id=%s",
+            (offline["id"],),
+        )
+    for expected in (near, near, farther, farther):
+        order = await ready(client, buyers[0], shop)
+        assert await race(1) == [True]
+        assert order["id"] in {o["order_id"] for o in await offers(client, expected)}
+    await ready(client, buyers[1], shop)
+    assert await race(1) == [True]
+    assert not await offers(client, distant)
+    assert not await offers(client, offline)
+    assert len(await offers(client, near)) == len(await offers(client, farther)) == 2
+
+
 async def test_slow_assignment_logs_stages_without_identifiers(caplog):
     ready_at = datetime.now(UTC)
     row = {

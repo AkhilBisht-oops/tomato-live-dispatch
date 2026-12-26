@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 
 from . import auth, dispatch, operations, orders, payments, riders, support, tracking
-from .db import enabled, initialize, make_pool
+from .db import enabled, initialize, make_pool, warm_postgis
 from .evaluation import cancel_interrupted_benchmark
 from .feeds import Feed, inboxes, positions
 
@@ -28,11 +28,11 @@ async def lifespan(app: FastAPI):
     # Keep short GPS writes and inbox reads away from the transaction queue.
     # Combined maximum remains 12 connections plus the shared LISTEN socket.
     async with (
-        make_pool(min_size=4, max_size=8) as pool,
+        make_pool(min_size=8, max_size=8) as pool,
         make_pool(min_size=3, max_size=4, autocommit=True) as feeds,
     ):
         await initialize(pool)
-        await asyncio.gather(pool.wait(), feeds.wait())
+        await asyncio.gather(warm_postgis(pool), warm_postgis(feeds))
         recovery = os.getenv("EVAL_CANCEL_BENCHMARK_AT")
         if recovery and enabled("ENABLE_EVAL"):
             async with pool.connection() as conn:

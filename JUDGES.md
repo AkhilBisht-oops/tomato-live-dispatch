@@ -60,7 +60,7 @@ The rider can wait for new offers with `GET /api/riders/{id}/offers?wait_seconds
 
 ### 5. How does the nearest rider win?
 
-Read [riders.py](app/riders.py), [feeds.py](app/feeds.py) and the `NEAREST` query in [dispatch.py](app/dispatch.py). A burst of GPS pings can share one SQL statement for up to 64 distinct riders. Each ping overwrites the previous position for that rider. PostGIS stores a geographic point and uses a spatial index to narrow the radius search.
+Read [riders.py](app/riders.py), [feeds.py](app/feeds.py) and the `NEAREST` query in [dispatch.py](app/dispatch.py). A burst of GPS pings can share one SQL statement for up to 64 distinct riders. Each ping overwrites the previous position for that rider. The worker filters for fresh positions first, checks the radius with PostGIS and ranks riders by distance before choosing a free slot.
 
 | Rider | Distance | Last ping | Free slots | Decision |
 |---|---:|---:|---:|---|
@@ -106,7 +106,7 @@ This is a small English intent model with deterministic tools. It has no externa
 
 Run `docker compose exec api python -m scripts.simulate --orders 300`. There are 200 slots across 100 riders. The worker must keep excess READY orders queued. The simulator releases one slot per rider, accepts the next hundred and verifies 100 paired pickups. For each pair, the server selects the shorter of two drop-off sequences and factors the first stop into the second customer's ETA.
 
-For the location write path, show `positions` in [schema.sql](app/schema.sql). Each rider has one current PostGIS point. A ping updates one row, and the GiST index narrows nearby searches. Committed changes wake only subscribed streams through one LISTEN connection per process. The database pool serves short snapshot reads, so an open stream does not occupy a pooled connection.
+For the location write path, show `positions` in [schema.sql](app/schema.sql). Each rider has one current PostGIS point. The `seen_at` index lets dispatch skip offline riders even when many past riders were in the same small area. Committed changes wake only subscribed streams through one LISTEN connection per process. The database pool serves short snapshot reads, so an open stream does not occupy a pooled connection.
 
 ## What the measurements establish
 

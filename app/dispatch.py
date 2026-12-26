@@ -14,23 +14,30 @@ PICKUP_GRACE = timedelta(minutes=2)
 
 # Rediscovery after a full pass favors the least recently tried rider.
 # Lock one physical slot instead of serializing all riders in a city.
+# A dense area can contain thousands of historical positions. Filter by the
+# freshness index first and calculate distance once per rider, not per slot.
 NEAREST = """
+    WITH fresh AS MATERIALIZED (
+        SELECT rider_id,point FROM positions
+        WHERE seen_at > statement_timestamp() - interval '60 seconds'
+    ), nearby AS MATERIALIZED (
+        SELECT p.rider_id, ST_Distance(p.point,shop.home) AS meters
+        FROM actors AS shop JOIN fresh p ON ST_DWithin(p.point,shop.home,%s)
+        WHERE shop.id=%s
+    )
     SELECT s.rider_id,s.slot
-    FROM actors AS shop
-    JOIN positions AS p ON ST_DWithin(p.point,shop.home,%s)
+    FROM nearby AS p
     JOIN rider_slots AS s ON s.rider_id=p.rider_id
     LEFT JOIN (
         SELECT rider_id,max(created_at) AS last_try FROM offers
         WHERE order_id=%s GROUP BY rider_id
     ) AS h ON h.rider_id=s.rider_id
-    WHERE shop.id=%s
-      AND p.seen_at > statement_timestamp() - interval '60 seconds'
-      AND (h.last_try IS NULL OR h.last_try < statement_timestamp() - interval '60 seconds')
+    WHERE (h.last_try IS NULL OR h.last_try < statement_timestamp() - interval '60 seconds')
       AND NOT EXISTS (
         SELECT 1 FROM offers AS taken
         WHERE taken.rider_id=s.rider_id AND taken.slot=s.slot
           AND taken.state IN ('OPEN','ASSIGNED'))
-    ORDER BY h.last_try NULLS FIRST, ST_Distance(p.point,shop.home), s.rider_id,s.slot
+    ORDER BY h.last_try NULLS FIRST, p.meters, s.rider_id,s.slot
     LIMIT 1 FOR UPDATE OF s SKIP LOCKED
 """
 
@@ -117,7 +124,7 @@ async def reserve_offer(conn, oid, restaurant_id):
     # Bound the work per transaction. On exhaustion the job remains due.
     radius = int(os.getenv("RADIUS_METERS", "5000"))
     for _ in range(8):
-        if await one(conn, RESERVE, (radius, oid, restaurant_id, oid, oid)):
+        if await one(conn, RESERVE, (radius, restaurant_id, oid, oid, oid)):
             return
 
 

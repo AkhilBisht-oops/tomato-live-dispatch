@@ -1,5 +1,6 @@
+import asyncio
 import os
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -32,6 +33,22 @@ async def single_statement(pool):
             yield conn
         finally:
             await conn.set_autocommit(False)
+
+
+async def warm_postgis(pool):
+    """Load PostGIS and the geography distance routines once per startup connection."""
+    await pool.wait()
+    async with AsyncExitStack() as stack:
+        # Hold each connection so the pool cannot give us the same session twice.
+        connections = [
+            await stack.enter_async_context(pool.connection()) for _ in range(pool.min_size)
+        ]
+        sql = """
+            WITH points AS (
+                SELECT ST_Point(0,0,4326)::geography AS a, ST_Point(0.001,0,4326)::geography AS b
+            ) SELECT ST_DWithin(a,b,5000), ST_Distance(a,b) FROM points
+        """
+        await asyncio.gather(*(conn.execute(sql) for conn in connections))
 
 
 async def initialize(pool):
