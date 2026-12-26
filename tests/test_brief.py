@@ -114,16 +114,17 @@ async def test_support_throttle_is_atomic_and_scoped(client):
     assert (await ask()).status_code == 200
 
 
-async def test_dispatch_wave_scales_with_queue(client):
+@pytest.mark.parametrize("pool_name,width", [("pool", 4), ("dispatch_pool", 3)])
+async def test_dispatch_wave_scales_with_queue(client, pool_name, width):
     buyers, shop, riders = await seed(client, 3, 2)
     for r in riders:
         await ping(client, r, 12.97)
-    pool = app.state.pool
+    pool = getattr(app.state, pool_name)
     assert await dispatch_wave(pool) == 0
     for _ in range(5):
         await ready(client, buyers[0], shop)
-    assert await dispatch_wave(pool) == 4
-    assert await dispatch_wave(pool) == 1
+    assert await dispatch_wave(pool) == width
+    assert await dispatch_wave(pool) == 5 - width
     assert await dispatch_wave(pool) == 0
     inboxes = [await offers(client, r) for r in riders]
     assert len({o["order_id"] for inbox in inboxes for o in inbox}) == 5

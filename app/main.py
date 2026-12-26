@@ -25,19 +25,22 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("Set WEBHOOK_SECRET")
     if int(os.getenv("RADIUS_METERS", "5000")) <= 0:
         raise RuntimeError("RADIUS_METERS must be positive")
-    # Keep short GPS writes and inbox reads away from the transaction queue.
+    # Pickup and delivery bursts cannot consume the connections used to
+    # queue READY orders, reserve slots or accept a time-limited offer.
     # Combined maximum remains 12 connections plus the shared LISTEN socket.
     async with (
-        make_pool(min_size=8, max_size=8) as pool,
-        make_pool(min_size=3, max_size=4, autocommit=True) as feeds,
+        make_pool(min_size=5, max_size=5) as pool,
+        make_pool(min_size=4, max_size=4) as dispatch_pool,
+        make_pool(min_size=3, max_size=3, autocommit=True) as feeds,
     ):
         await initialize(pool)
-        await asyncio.gather(warm_postgis(pool), warm_postgis(feeds))
+        await asyncio.gather(*(warm_postgis(p) for p in (pool, dispatch_pool, feeds)))
         recovery = os.getenv("EVAL_CANCEL_BENCHMARK_AT")
         if recovery and enabled("ENABLE_EVAL"):
             async with pool.connection() as conn:
                 await cancel_interrupted_benchmark(conn, recovery)
         app.state.pool = pool
+        app.state.dispatch_pool = dispatch_pool
         app.state.feeds = feeds
         app.state.assignment_times = riders.AssignmentTimes()
         app.state.verified_tokens = OrderedDict()
@@ -52,7 +55,8 @@ async def lifespan(app: FastAPI):
         if enabled("RUN_WORKER", "true"):
             tasks.append(
                 asyncio.create_task(
-                    dispatch.consume(pool, app.state.updates.dispatch_ready), name="dispatch"
+                    dispatch.consume(dispatch_pool, app.state.updates.dispatch_ready),
+                    name="dispatch",
                 )
             )
         app.state.tasks = tasks
@@ -110,8 +114,8 @@ async def health(request: Request):
     tasks = request.app.state.tasks
     if any(task.done() for task in tasks):
         raise HTTPException(503, "Background task stopped")
-    async with request.app.state.pool.connection() as conn:
-        await conn.execute("SELECT 1")
-    async with request.app.state.feeds.connection() as conn:
-        await conn.execute("SELECT 1")
+    state = request.app.state
+    for pool in (state.pool, state.dispatch_pool, state.feeds):
+        async with pool.connection() as conn:
+            await conn.execute("SELECT 1")
     return {"status": "ok", "tasks": [t.get_name() for t in tasks]}

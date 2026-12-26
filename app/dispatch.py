@@ -139,7 +139,8 @@ async def dispatch_wave(pool):
             ) pending
         """,
         )
-    width = demand["due"]
+    # Leave room for READY or an explicit acceptance in the shared worker pool.
+    width = min(demand["due"], max(1, pool.max_size - 1))
     if width == 0:
         return 0
     if width == 1:

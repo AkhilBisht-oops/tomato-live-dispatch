@@ -6,7 +6,7 @@ import logging
 import math
 import os
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from uuid import UUID
 
 import psycopg
@@ -28,6 +28,20 @@ class Updates:
         self.waiters = defaultdict(set)
         self.dispatch_ready = asyncio.Event()
         self.listening = asyncio.Event()
+        self.released = OrderedDict()
+
+    def slot_released(self, rider):
+        # A delivery woke a capacity waiter. Its rider may poll before the
+        # worker commits the next offer. Keep only a short-lived hint.
+        self.released[rider] = time.monotonic() + 1
+        self.released.move_to_end(rider)
+        if len(self.released) > 512:
+            self.released.popitem(last=False)
+        self.dispatch_ready.set()
+
+    def replacement_wait(self, rider):
+        remaining = self.released.pop(rider, 0) - time.monotonic()
+        return min(0.45, max(0, remaining))
 
     def unsubscribe(self, key, flag):
         listeners = self.waiters[key]

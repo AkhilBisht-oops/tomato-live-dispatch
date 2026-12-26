@@ -62,13 +62,21 @@ async def test_duplicate_ready_queues_once_under_contention(client):
         assert (await one(conn, "SELECT count(*) AS n FROM jobs"))["n"] == 1
 
 
-async def test_claim_progresses_with_all_feed_connections_busy(client):
+async def test_dispatch_progresses_while_feed_and_order_pools_are_busy(client):
+    from app.dispatch import dispatch_one
+
     buyers, shop, (rider,) = await seed(client, 1)
     await ping(client, rider, 12.97)
-    order = await ready(client, buyers[0], shop)
-    await race(1)
-    (offer,) = await offers(client, rider)
+    order = (await place(client, buyers[0], shop)).raise_for_status().json()
+    (await client.post(HOOK, **payment(order))).raise_for_status()
+    (await step(client, order, shop, "ACCEPTED")).raise_for_status()
     async with AsyncExitStack() as stack:
+        for _ in range(app.state.pool.max_size):
+            await stack.enter_async_context(app.state.pool.connection())
+        response = await asyncio.wait_for(step(client, order, shop, "READY"), 2)
+        response.raise_for_status()
+        assert await asyncio.wait_for(dispatch_one(app.state.dispatch_pool), 2)
+        (offer,) = await offers(client, rider)
         feeds = app.state.feeds
         for _ in range(feeds.max_size):
             conn = await stack.enter_async_context(feeds.connection())
@@ -233,6 +241,35 @@ async def test_older_capacity_retry_beats_a_newer_due_order(client):
     assert await race(1) == [True]
     (offer,) = await offers(client, rider)
     assert offer["order_id"] == oldest["id"]
+
+
+async def test_first_poll_after_slot_release_can_observe_pending_offer(client, monkeypatch):
+    buyers, shop, (rider,) = await seed(client, 1, 1)
+    await ping(client, rider, 12.97)
+    first = await ready(client, buyers[0], shop)
+    await race(1)
+    (offer,) = await offers(client, rider)
+    (await take(client, rider, offer)).raise_for_status()
+    (await step(client, first, rider, "PICKED_UP")).raise_for_status()
+    waiting = await ready(client, buyers[1], shop)
+    await race(1)
+    await asyncio.wait_for(app.state.updates.listening.wait(), 3)
+    (await step(client, first, rider, "DELIVERED")).raise_for_status()
+    url = rp(rider) + "/offers?wait_seconds=0"
+    snapshot = await client.get(url, headers=auth(rider))
+    assert snapshot.raise_for_status().json() == {"offers": []}
+    read = watch_inbox_read(monkeypatch)
+    poll = asyncio.create_task(offers(client, rider))
+    try:
+        await asyncio.wait_for(read.wait(), 2)
+        assert not poll.done()
+        assert await race(1) == [True]
+        (replacement,) = await asyncio.wait_for(poll, 2)
+        assert replacement["order_id"] == waiting["id"]
+        assert not app.state.updates.released
+    finally:
+        poll.cancel()
+        await asyncio.gather(poll, return_exceptions=True)
 
 
 async def test_only_successful_rider_transition_can_release_a_slot(client):

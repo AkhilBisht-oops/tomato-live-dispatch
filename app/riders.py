@@ -78,15 +78,20 @@ async def offers(
     user: User,
     wait_seconds: Annotated[int, Query(ge=0, le=10)] = 0,
 ):
-    """Return open offers immediately, or wait up to 10 seconds for the first offer."""
+    """Return open offers. Use wait_seconds=0 for a snapshot or 1–10 to wait.
+
+    With no parameter, the first poll after freeing capacity for a waiting job
+    can wait up to 450 ms for the worker to publish a replacement offer.
+    """
     user.require("rider", id)
     state = request.app.state
-    if not wait_seconds:
+    wait = wait_seconds if request.scope["query_string"] else state.updates.replacement_wait(id)
+    if not wait:
         return {"offers": await open_offers(state.inboxes, id)}
 
     # Subscribe before reading so an offer cannot fall between the read and wait.
     # No connection is checked out while the rider waits for a notification.
-    deadline = time.monotonic() + wait_seconds
+    deadline = time.monotonic() + wait
     key = f"offers:{id}"
     flag = asyncio.Event()
     state.updates.waiters[key].add(flag)
@@ -150,10 +155,14 @@ async def accept(id: UUID, offerId: UUID, request: Request, user: User):
     user.require("rider", id)
     start = time.monotonic()
     try:
-        async with single_statement(request.app.state.pool) as conn:
+        async with single_statement(request.app.state.dispatch_pool) as conn:
             row = await one(
                 conn,
-                """SELECT (accepted).*, offered_at, statement_timestamp() AS received_at
+                """SELECT (accepted).id,(accepted).customer_id,(accepted).restaurant_id,
+                          (accepted).rider_id,(accepted).status,(accepted).total,
+                          (accepted).created_at,(accepted).paid_at,(accepted).refunded_at,
+                          (accepted).ready_at,(accepted).assigned_at,
+                          offered_at, statement_timestamp() AS received_at
                    FROM tomato_claim(%s,%s,%s,%s)""",
                 (offerId, id, int(os.getenv("RADIUS_METERS", "5000")), PICKUP_GRACE),
             )

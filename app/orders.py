@@ -193,10 +193,11 @@ async def confirm_refund(id: UUID, body: RefundConfirmation, user: User, request
     return display(row)
 
 
-async def advance(pool, oid, target, user):
+async def advance(state, oid, target, user):
     """Apply a legal forward step and all its side effects in a single statement."""
     previous, role, field = STEPS[target]
     user.require(role)
+    pool = state.dispatch_pool if target == "READY" else state.pool
     # Both identifiers come from the fixed STEPS table, never from client input.
     changed = f"""
         UPDATE orders SET status=%s, {field}=clock_timestamp()
@@ -220,11 +221,16 @@ async def advance(pool, oid, target, user):
             ) SELECT * FROM changed
         """
     elif target == "DELIVERED":
-        sql = f"WITH changed AS ({changed}), {RELEASE_SLOT} SELECT * FROM changed"
+        sql = f"""
+            WITH changed AS ({changed}), {RELEASE_SLOT}
+            SELECT changed.*, EXISTS (SELECT 1 FROM woken) AS woke_waiter FROM changed
+        """
         args += ("DONE",)
     async with single_statement(pool) as conn:
         row = await one(conn, sql, args)
         if row:
+            if row.get("woke_waiter"):
+                state.updates.slot_released(user.id)
             return display(row)
         # Failed guards must never release capacity, remove jobs or change status.
         order = await get_row(conn, oid)
@@ -238,12 +244,12 @@ async def advance(pool, oid, target, user):
 @router.post("/{id}/status", response_model=OrderView)
 async def change_status(id: UUID, body: Transition, user: User, request: Request):
     target = body.status
-    pool = request.app.state.pool
+    state = request.app.state
     if target in STEPS:
-        return await advance(pool, id, target, user)
+        return await advance(state, id, target, user)
     if target != "CANCELLED":
         raise HTTPException(409, "Illegal transition")
-    async with pool.connection() as conn:
+    async with state.pool.connection() as conn:
         row = await get_row(conn, id, lock=True)
         if user.role != "admin":
             if user.role not in ("customer", "restaurant"):
