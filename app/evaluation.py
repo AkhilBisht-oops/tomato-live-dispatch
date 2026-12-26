@@ -38,11 +38,16 @@ async def cancel_interrupted_benchmark(conn, start):
         or len({(row["restaurant_id"], row["run"]) for row in rows}) != 1
         or not set(range(10)).issubset(sequences)
         or len(sequences) != len(rows)
-        or any(row["status"] not in {"PLACED", "ACCEPTED", "READY"} for row in rows)
+        or any(row["status"] not in {"PLACED", "ACCEPTED", "READY", "CANCELLED"} for row in rows)
     ):
         log.warning("Benchmark recovery skipped. No unique incomplete run matched.")
         return
-    ids = [row["id"] for row in rows]
+    # A stopped client may already have cancelled most of its orders. Use
+    # them to identify the run without changing their original audit times.
+    ids = [row["id"] for row in rows if row["status"] != "CANCELLED"]
+    if not ids:
+        log.warning("Benchmark recovery found no remaining unfinished orders.")
+        return
     await conn.execute(
         "UPDATE orders SET status='CANCELLED',finished_at=clock_timestamp() WHERE id=ANY(%s)",
         (ids,),

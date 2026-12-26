@@ -234,3 +234,63 @@ async def test_batch_rejects_different_restaurants_without_partial_pickup(client
             (await client.get("/api/orders/" + oid, headers=auth(rider))).raise_for_status().json()
         )
         assert row["status"] == "READY"
+
+
+async def test_wave_ranks_first_offers_by_age_and_distance_in_one_restaurant(client):
+    buyers, shop, (near, far) = await seed(client, 2, 1)
+    _, other, _ = await seed(client, 0)
+    await ping(client, far, 12.98)
+    await ping(client, near, 12.97)
+    first = await ready(client, buyers[0], shop)
+    separate = await ready(client, buyers[1], other)
+    second = await ready(client, buyers[1], shop)
+    waiting = await ready(client, buyers[0], shop)
+    pool = app.state.dispatch_pool
+    assert await dispatch_wave(pool) == 3
+    assert [o["order_id"] for o in await offers(client, near)] == [first["id"]]
+    assert [o["order_id"] for o in await offers(client, far)] == [second["id"]]
+    async with pool.connection() as conn:
+        sql = "SELECT last_result FROM jobs WHERE order_id=%s"
+        assert (await one(conn, sql, (waiting["id"],)))["last_result"] == "NO_RIDER_AVAILABLE"
+        assert (await one(conn, sql, (separate["id"],)))["last_result"] is None
+    (await step(client, first, shop, "CANCELLED")).raise_for_status()
+    assert await dispatch_wave(pool) >= 1
+    assert [o["order_id"] for o in await offers(client, near)] == [separate["id"]]
+
+
+async def test_concurrent_waves_cannot_duplicate_slots_or_assignments(client):
+    buyers, shop, riders = await seed(client, 4, 2)
+    for rider in riders:
+        await ping(client, rider, 12.97)
+    orders = [await ready(client, buyers[0], shop) for _ in range(12)]
+    pool = app.state.dispatch_pool
+    await asyncio.gather(*(dispatch_wave(pool) for _ in range(10)))
+    # Contended slots may be skipped during a concurrent scan. Retry the
+    # unoffered jobs only, then verify both uniqueness constraints at capacity.
+    async with pool.connection() as conn:
+        await conn.execute("UPDATE jobs SET due_at=now() WHERE last_result='NO_RIDER_AVAILABLE'")
+    for _ in range(4):
+        await dispatch_wave(pool)
+    inboxes = [await offers(client, rider) for rider in riders]
+    assert all(len(rows) == 2 for rows in inboxes)
+    ids = {row["order_id"] for rows in inboxes for row in rows}
+    assert len(ids) == 8 and ids <= {order["id"] for order in orders}
+
+
+async def test_wave_keeps_per_order_history_when_retrying_expired_offer(client):
+    buyers, shop, (near, far) = await seed(client, 2, 2)
+    await ping(client, near, 12.97)
+    await ping(client, far, 12.98)
+    old = await ready(client, buyers[0], shop)
+    pool = app.state.dispatch_pool
+    assert await dispatch_wave(pool) == 1
+    (expired,) = await offers(client, near)
+    async with pool.connection() as conn:
+        await conn.execute("UPDATE offers SET expires_at=clock_timestamp()")
+        await conn.execute("UPDATE jobs SET due_at=clock_timestamp()")
+    fresh = await ready(client, buyers[1], shop)
+    assert await dispatch_wave(pool) == 1
+    assert (await take(client, near, expired)).status_code == 409
+    assert [o["order_id"] for o in await offers(client, far)] == [old["id"]]
+    assert await dispatch_wave(pool) == 1
+    assert [o["order_id"] for o in await offers(client, near)] == [fresh["id"]]

@@ -54,7 +54,22 @@ async def test_recovery_is_limited_to_one_interrupted_benchmark(client, monkeypa
         await cancel_interrupted_benchmark(conn, started.isoformat())
         assert (await one(conn, "SELECT count(*) AS n FROM jobs"))["n"] == 141
         await conn.execute("UPDATE orders SET idem=%s WHERE idem LIKE '%%-139'", (f"{run}-139",))
+        # Simulate a client that cancelled some requests before losing the connection.
+        await conn.execute(
+            """
+            UPDATE orders SET status='CANCELLED',finished_at=created_at
+            WHERE idem=ANY(%s) AND id NOT IN (SELECT order_id FROM offers)
+            """,
+            ([f"{run}-1", f"{run}-2"],),
+        )
+        await conn.execute(
+            "DELETE FROM jobs WHERE order_id IN (SELECT id FROM orders WHERE status='CANCELLED')"
+        )
         await cancel_interrupted_benchmark(conn, started.isoformat())
+        await cancel_interrupted_benchmark(conn, started.isoformat())
+        assert await one(
+            conn, "SELECT 1 FROM orders WHERE status='CANCELLED' AND finished_at=created_at"
+        )
         assert (await one(conn, "SELECT count(*) AS n FROM orders WHERE status='CANCELLED'"))[
             "n"
         ] == 140

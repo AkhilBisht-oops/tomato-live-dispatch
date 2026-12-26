@@ -16,15 +16,25 @@ PICKUP_GRACE = timedelta(minutes=2)
 # Lock one physical slot instead of serializing all riders in a city.
 # A dense area can contain thousands of historical positions. Filter by the
 # freshness index first and calculate distance once per rider, not per slot.
-NEAREST = """
-    WITH fresh AS MATERIALIZED (
+NEARBY = """
+    fresh AS MATERIALIZED (
         SELECT rider_id,point FROM positions
         WHERE seen_at > statement_timestamp() - interval '60 seconds'
     ), nearby AS MATERIALIZED (
         SELECT p.rider_id, ST_Distance(p.point,shop.home) AS meters
         FROM actors AS shop JOIN fresh p ON ST_DWithin(p.point,shop.home,%s)
-        WHERE shop.id=%s
+        WHERE shop.id={restaurant}
     )
+"""
+FREE_SLOT = """
+    NOT EXISTS (
+        SELECT 1 FROM offers AS taken
+        WHERE taken.rider_id=s.rider_id AND taken.slot=s.slot
+          AND taken.state IN ('OPEN','ASSIGNED'))
+"""
+
+NEAREST = f"""
+    WITH {NEARBY.format(restaurant="%s")}
     SELECT s.rider_id,s.slot
     FROM nearby AS p
     JOIN rider_slots AS s ON s.rider_id=p.rider_id
@@ -33,10 +43,7 @@ NEAREST = """
         WHERE order_id=%s GROUP BY rider_id
     ) AS h ON h.rider_id=s.rider_id
     WHERE (h.last_try IS NULL OR h.last_try < statement_timestamp() - interval '60 seconds')
-      AND NOT EXISTS (
-        SELECT 1 FROM offers AS taken
-        WHERE taken.rider_id=s.rider_id AND taken.slot=s.slot
-          AND taken.state IN ('OPEN','ASSIGNED'))
+      AND {FREE_SLOT}
     ORDER BY h.last_try NULLS FIRST, p.meters, s.rider_id,s.slot
     LIMIT 1 FOR UPDATE OF s SKIP LOCKED
 """
@@ -128,30 +135,68 @@ async def reserve_offer(conn, oid, restaurant_id):
             return
 
 
-async def dispatch_wave(pool):
-    """Scale assignment work with demand, reserving most pool connections for the API."""
-    async with single_statement(pool) as conn:
-        demand = await one(
-            conn,
-            """
-            SELECT count(*) AS due FROM (
-                SELECT 1 FROM jobs WHERE due_at<=statement_timestamp() LIMIT 4
-            ) pending
-        """,
-        )
-    # Leave room for READY or an explicit acceptance in the shared worker pool.
-    width = min(demand["due"], max(1, pool.max_size - 1))
-    if width == 0:
-        return 0
-    if width == 1:
-        return int(await dispatch_one(pool))
-    results = await asyncio.gather(
-        *(dispatch_one(pool) for _ in range(width)), return_exceptions=True
+# Only orders with no offer history can share a nearest-slot search. A
+# previous rejection, expired offer or assignment needs per-order recovery.
+# Lock the oldest due job first so a constant stream of new orders cannot
+# starve a due expiry. Other workers skip locked orders and rider slots.
+FIRST_OFFERS = f"""
+    WITH head AS MATERIALIZED (
+        SELECT o.id,o.restaurant_id
+        FROM jobs j JOIN orders o ON o.id=j.order_id
+        WHERE j.due_at<=statement_timestamp() AND o.status='READY'
+        ORDER BY CASE WHEN j.last_result='NO_RIDER_AVAILABLE'
+                      THEN o.ready_at ELSE j.due_at END,
+                 j.due_at,j.order_id LIMIT 1 FOR UPDATE OF o,j SKIP LOCKED
+    ), waiting AS MATERIALIZED (
+        SELECT o.id,o.ready_at
+        FROM head h JOIN orders o ON o.restaurant_id=h.restaurant_id
+        JOIN jobs j ON j.order_id=o.id
+        WHERE j.due_at<=statement_timestamp() AND o.status='READY' AND o.rider_id IS NULL
+          AND (j.last_result IS NULL OR j.last_result='NO_RIDER_AVAILABLE')
+          AND NOT EXISTS (SELECT 1 FROM offers f WHERE f.order_id=h.id)
+          AND NOT EXISTS (SELECT 1 FROM offers f WHERE f.order_id=o.id)
+        ORDER BY o.ready_at,o.id LIMIT %s FOR UPDATE OF o,j SKIP LOCKED
+    ), {NEARBY.format(restaurant="(SELECT restaurant_id FROM head)")},
+    slots AS MATERIALIZED (
+        SELECT s.rider_id,s.slot,p.meters
+        FROM nearby p JOIN rider_slots s ON s.rider_id=p.rider_id
+        WHERE {FREE_SLOT}
+        ORDER BY p.meters,s.rider_id,s.slot
+        LIMIT (SELECT count(*) FROM waiting) FOR UPDATE OF s SKIP LOCKED
+    ), pairs AS MATERIALIZED (
+        SELECT w.id,s.rider_id,s.slot FROM
+        (SELECT id,row_number() OVER (ORDER BY ready_at,id) AS n FROM waiting) w
+        LEFT JOIN
+        (SELECT rider_id,slot,row_number() OVER (ORDER BY meters,rider_id,slot) AS n FROM slots) s
+        USING(n)
+    ), reserved AS (
+        INSERT INTO offers(order_id,rider_id,slot)
+        SELECT id,rider_id,slot FROM pairs WHERE rider_id IS NOT NULL
+        ON CONFLICT DO NOTHING RETURNING order_id,rider_id,expires_at
+    ), updated AS (
+        UPDATE jobs j SET
+            due_at=COALESCE(r.expires_at,clock_timestamp()+interval '1 second'),
+            last_result=CASE WHEN r.rider_id IS NULL THEN 'NO_RIDER_AVAILABLE' ELSE 'OFFERED' END
+        FROM pairs p LEFT JOIN reserved r ON r.order_id=p.id
+        WHERE j.order_id=p.id AND (p.rider_id IS NULL OR r.order_id IS NOT NULL)
+        RETURNING CASE WHEN r.rider_id IS NOT NULL
+                       THEN pg_notify('tomato_offers',r.rider_id::text) END
     )
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
-    return sum(results)
+    SELECT EXISTS (SELECT 1 FROM head) AS due, (SELECT count(*) FROM updated) AS processed
+"""
+
+
+async def dispatch_wave(pool):
+    """Reserve first offers at one restaurant with a single worker round trip."""
+    width = min(4, max(1, pool.max_size - 1))
+    radius = int(os.getenv("RADIUS_METERS", "5000"))
+    async with single_statement(pool) as conn:
+        result = await one(conn, FIRST_OFFERS, (width, radius))
+    if result["processed"] or not result["due"]:
+        return result["processed"]
+    # The head needs recovery, or every candidate lost a slot race. Re-read
+    # under a fresh snapshot. A partial conflict stays due for the next wave.
+    return int(await dispatch_one(pool))
 
 
 async def consume(pool, wake=None):
@@ -159,11 +204,7 @@ async def consume(pool, wake=None):
     while True:
         try:
             if wake is not None:
-                signalled = wake.is_set()
                 wake.clear()
-                if signalled:
-                    # First job on a commit needs no demand-counting round trip.
-                    await dispatch_one(pool)
             if not await dispatch_wave(pool):
                 if wake is None:
                     await asyncio.sleep(0.25)
